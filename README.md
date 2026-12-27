@@ -91,6 +91,18 @@ Code, tables and formulas are skipped. Sections such as Methods and References a
 | `paper_reader.spec`, `portaudio_hook.py`, `build_mac.sh` | Build the app |
 | `obsidian_plugin` | The Obsidian plugin |
 
+## Models
+
+The model files are not in this repository. They are downloaded from their official pages, without an account.
+
+| Model | Downloaded from | Downloaded by | Saved in | Licence |
+|---|---|---|---|---|
+| Kokoro-82M with voices | [hexgrad/Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) on Hugging Face | `download_models.py` or the first start | `models/Kokoro-82M` | Apache 2.0 |
+| Docling layout model (heron) | [docling-project/docling-layout-heron](https://huggingface.co/docling-project/docling-layout-heron) on Hugging Face | `download_models.py` | `models/docling` | Apache 2.0 |
+| en_core_web_sm 3.8.0 | [explosion/spacy-models](https://github.com/explosion/spacy-models/releases/tag/en_core_web_sm-3.8.0) on GitHub | `requirements.txt` | The conda environment | MIT |
+
+**Credits.** The Kokoro authors list two Creative Commons datasets in their training data, [Koniwa](https://github.com/koniwa/koniwa) (CC BY 3.0) and SIWIS (CC BY 4.0). See the [model page](https://huggingface.co/hexgrad/Kokoro-82M) and its [voice list](https://huggingface.co/hexgrad/Kokoro-82M/blob/main/VOICES.md).
+
 ## Licence
 
 Copyright (C) 2026 cemilcansaylan
