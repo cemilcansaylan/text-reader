@@ -91,17 +91,25 @@ Code, tables and formulas are skipped. Sections such as Methods and References a
 | `paper_reader.spec`, `portaudio_hook.py`, `build_mac.sh` | Build the app |
 | `obsidian_plugin` | The Obsidian plugin |
 
-## Built with
-
-| Project | Licence |
-|---|---|
-| [Kokoro](https://github.com/hexgrad/kokoro) | Apache 2.0 |
-| [PyMuPDF](https://github.com/pymupdf/PyMuPDF) | AGPL 3.0 or commercial |
-| [Docling](https://github.com/docling-project/docling) | MIT |
-| [PyTorch](https://github.com/pytorch/pytorch) | BSD style |
-
-The models are downloaded from Hugging Face and are not part of this repository.
-
 ## Licence
 
-No licence has been chosen for this repository yet.
+Copyright (C) 2026 cemilcansaylan
+
+This project is free software under the [GNU Affero General Public License, version 3](LICENSE). You may use, change and share it, also commercially. If you share it or a changed version, you must share the source code under the same licence. There is no warranty.
+
+This repository contains only its own source code. The software and models below are installed or downloaded separately and keep their own licences.
+
+| Software or model | Used for | Licence |
+|---|---|---|
+| [PyMuPDF](https://github.com/pymupdf/PyMuPDF) | Reading and drawing PDFs | AGPL 3.0 or commercial |
+| [eSpeak NG](https://github.com/espeak-ng/espeak-ng) and phonemizer-fork | Pronunciation of rare words | GPL 3.0 or later |
+| [espeakng-loader](https://github.com/thewh1teagle/espeakng-loader) | Loading eSpeak NG | MIT |
+| [Kokoro](https://github.com/hexgrad/kokoro), Misaki and the [Kokoro-82M model](https://huggingface.co/hexgrad/Kokoro-82M) | Voice | Apache 2.0 |
+| [Docling](https://github.com/docling-project/docling) | Vision layout | MIT |
+| [Docling layout model](https://huggingface.co/docling-project/docling-layout-heron) | Vision layout | Apache 2.0 |
+| [PyTorch](https://github.com/pytorch/pytorch) | Running the models | BSD style |
+| [spaCy](https://github.com/explosion/spaCy) and en_core_web_sm | Text analysis | MIT |
+| Marko, Beautiful Soup, sounddevice | Markdown, web pages, sound | MIT |
+| NumPy, SoundFile | Audio data | BSD |
+
+An app that you build contains these packages. If you share such an app, follow their licences too. On Linux, a build with the NVIDIA version of PyTorch also contains proprietary NVIDIA libraries, so do not share that build without checking the NVIDIA terms.
