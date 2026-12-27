@@ -1,0 +1,392 @@
+"""Local reader for academic papers and notes (PDF, Markdown, saved .html or article URL) -> speech (live + MP3).
+pip install "kokoro>=0.9.4" soundfile sounddevice pymupdf requests beautifulsoup4   (+ docling for --vision)
+usage: python paper_reader.py paper.pdf -o paper.mp3   |   python paper_reader.py https://www.nature.com/articles/... --dry
+"""
+import os
+from pathlib import Path
+
+REPO = "hexgrad/Kokoro-82M"
+MODELS = Path(__file__).resolve().parent / "models" / "Kokoro-82M"  # model + voices, next to this script
+DOCLING_OK = MODELS.parent / ".docling_ok"  # written after docling's models are cached
+DOCLING = MODELS.parent / "docling"  # filled by download_models.py, packed into the app
+
+
+def _local():
+    return bool(list(MODELS.glob("*.pth")) and list(MODELS.glob("voices/*.pt")))
+
+
+# automatic: online only until everything is downloaded, then offline (no HF calls, no warning)
+os.environ["HF_HUB_OFFLINE"] = "1" if _local() and DOCLING_OK.exists() else "0"
+os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+
+import argparse, base64, difflib, json, queue, re, sys, threading
+from collections import Counter
+
+import numpy as np
+import sounddevice as sd
+import soundfile as sf
+
+SR = 24000
+STOP = re.compile(r"^(references|methods|acknowledge?ments?|author contributions|competing interests|data availability|"
+                  r"code availability|additional information|extended data|supplementary information|online content|reporting summary)\b", re.I)
+CAPTION = re.compile(r"^(Extended Data |Supplementary )?(Fig\.?|Figure|Table)\s*\d+\s*[|.:]", re.I)
+JUNK = re.compile(r"^(Article|Letter|Analysis|Resource|Brief Communication|Research Article|Original Article|This month|"
+                  r"Check for updates|Received|Accepted|Revised|Published( online)?|e-mail|Correspondence|Open Access|"
+                  r"Citation|Copyright|©|nature \w+)\b", re.I)
+PAREN = r"(?:[^()]|\([^()]*\))*"
+SUBS = [
+    (r"\s*•\s*", "\n"), (r"\xad\s*", ""), (r"(\w)-\s+([a-z])", r"\1\2"),
+    (rf"\s*\({PAREN}\b(?:Figs?\.|Figures?|Tables?|Supplementary|Extended Data){PAREN}\)", ""),  # (Fig. 1a)
+    (r"\s*\([^()]*(?:et al\.|[A-Z][\w'’-]+,? (?:19|20)\d\d[a-z]?)[^()]*\)", ""),  # (Smith et al., 2020)
+    (r"\s*\[\d+(?:\s*[,–-]\s*\d+)*\]", ""), (r"https?://\S+|doi:\s*\S+", ""),  # [12], links
+    (r"\b(?:Figs?\.|Figures?)\s*(\d+)[a-z]?(?:\([ivx]+\))?(?:\s*(?:[–,-]|and)\s*(?:(?:\d+[a-z]?|[a-z]\b)(?:\([ivx]+\))?|\([ivx]+\)))*", r"Figure \1"),
+    (r"\bet al\.", "and colleagues"), (r"\be\.g\.,?", "for example"),
+    (r"\bi\.e\.,?", "that is"), (r"\bvs\.", "versus"), (r"\bapprox\.", "approximately"), (r"\bca\.", "about"),
+    (r"-?[µμ]m\b", " micrometres"), (r"[µμ]M\b", " micromolar"), (r"[µμ]l\b", " microlitres"), (r"[µμ]g\b", " micrograms"),
+    (r"°C", " degrees Celsius"), (r"±", " plus or minus "), (r"~", "about "), (r"×", " times "), (r"−(?=\d)", "minus "),
+    (r"≤", " less than or equal to "), (r"≥", " greater than or equal to "), (r"<", " less than "), (r">", " greater than "),
+    (r"[^\S\n]+", " "), (r" ([,.;:)])", r"\1"),
+]
+
+
+def clean(text):
+    for pat, rep in SUBS:
+        text = re.sub(pat, rep, text)
+    return "\n".join(l.strip() for l in text.splitlines() if len(l.strip()) > 3)
+
+
+def _xycut(blocks, gap):
+    """Reading order from page geometry: split on wide empty rows, then on empty column gutters, recursively."""
+    for axis, g in ((1, gap), (0, 6)):
+        bs = sorted(blocks, key=lambda b: b[axis])
+        groups, end = [[bs[0]]], bs[0][axis + 2]
+        for b in bs[1:]:
+            (groups.append([b]) if b[axis] - end > g else groups[-1].append(b))
+            end = max(end, b[axis + 2])
+        if len(groups) > 1:
+            return [b for grp in groups for b in _xycut(grp, gap)]
+    return sorted(blocks, key=lambda b: b[1])
+
+
+def _line(line, body):
+    out, base = "", max(s["origin"][1] for s in line["spans"])
+    for s in line["spans"]:
+        t = s["text"]
+        raised = s["flags"] & 1 or (s["size"] < 0.8 * body and s["origin"][1] < base - 1)
+        if raised:  # superscript: citation unless it is an exponent (10^-7, s^-1, cm^3)
+            if out.endswith("10"):
+                t = f" to the power {t} "
+            elif out[-1:].isalpha() and t.strip() in ("−1", "-1"):
+                out, t = re.sub(r"(\S+)$", r"per \1", out), ""
+            elif out[-1:].isalpha() and t.strip() in ("2", "3"):
+                t = " squared" if t.strip() == "2" else " cubed"
+            else:
+                continue
+        out += t
+    return out
+
+
+def pdf_paragraphs(path):
+    """[(text, [(page_index, line Rect, chars), ...]), ...] in reading order, main text only."""
+    import pymupdf
+    doc = pymupdf.open(path)
+    sizes = Counter()
+    for p in doc:
+        for s in (s for b in p.get_text("dict")["blocks"] for l in b.get("lines", []) for s in l["spans"]):
+            sizes[round(s["size"], 1)] += len(s["text"].strip())
+    mode = max(range(4, 30), key=lambda k: sum(n for z, n in sizes.items() if abs(z - k) <= 0.5))
+    near = {z: n for z, n in sizes.items() if abs(z - mode) <= 0.5}
+    body = 0.94 * sum(z * n for z, n in near.items()) / sum(near.values())  # min size of body text
+    out = []
+    for pno, p in enumerate(doc):
+        h = p.rect.height
+        figs = [pymupdf.Rect(i["bbox"]) for i in p.get_image_info()] + p.cluster_drawings()
+        figs = [r + (-4, -4, 4, 4) for r in figs if r.width > 40 and r.height > 40]
+        blocks = []
+        for b in p.get_text("dict")["blocks"]:
+            spans = [s for l in b.get("lines", []) for s in l["spans"] if s["text"].strip()]
+            if not spans:
+                continue
+            x0, y0, x1, y1 = b["bbox"]
+            big = sum(len(s["text"]) for s in spans if s["size"] >= body) / sum(len(s["text"]) for s in spans)
+            lines = [_line(l, body / 0.94).strip() for l in b["lines"] if l["spans"]]
+            bold = 0  # leading all-bold lines = heading, read with a pause after it
+            while bold < len(lines) - 1 and all(s["flags"] & 16 for s in b["lines"][bold]["spans"] if s["text"].strip()):
+                bold += 1
+            if any(s["flags"] & 16 for s in b["lines"][bold]["spans"] if s["text"].strip()):
+                bold = 0  # all bold (title, abstract) or run-in heading: no split
+            head = " ".join(lines[:bold] or lines[:1])
+            text = (head + "\n" if bold else "") + " ".join(lines[bold:] if bold else lines)
+            if JUNK.match(text) or not re.search(r"[A-Za-z]{3}", text):  # labels, panel letters
+                continue
+            rects = [(pymupdf.Rect(l["bbox"]), max(len(t), 1)) for l, t in zip([l for l in b["lines"] if l["spans"]], lines)]
+            row = (x0, y0, x1, y1, head, text, rects)
+            if y1 < 0.085 * h or y0 > 0.93 * h or big < 0.6 or CAPTION.match(text) \
+                    or any(pymupdf.Point((x0 + x1) / 2, (y0 + y1) / 2) in r for r in figs):
+                if len(head) < 40 and STOP.match(head):  # stop headings may be styled small
+                    blocks.append(row)
+                continue
+            blocks.append(row)
+        for *_, head, text, rects in (_xycut(blocks, 2 * body) if blocks else []):
+            if len(head) < 40 and STOP.match(head):
+                return out
+            locs = [(pno, r, w) for r, w in rects]  # per text line: page, box, length (to follow the voice)
+            if out and text[:1].islower() and not out[-1][0].rstrip().endswith((".", "?", "!", ":")):
+                out[-1] = (out[-1][0] + " " + text, out[-1][1] + locs)  # continues across column or page
+            else:
+                out.append((text, locs))
+    return out
+
+
+def pdf_paragraphs_vision(path):
+    """Same output, but a vision layout model (docling) looks at each rendered page to label the regions."""
+    import pymupdf
+    from docling.datamodel.base_models import InputFormat
+    from docling.datamodel.pipeline_options import PdfPipelineOptions
+    from docling.document_converter import DocumentConverter, PdfFormatOption
+    from docling_core.types.doc import DocItemLabel as L
+    opts = PdfPipelineOptions(do_ocr=False, do_table_structure=False,
+                              artifacts_path=DOCLING if DOCLING.exists() else None)  # None: docling's own cache
+    doc = DocumentConverter(format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=opts)}).convert(path).document
+    out = []
+    for item, _ in doc.iterate_items():
+        label, text = getattr(item, "label", None), getattr(item, "text", "").strip()
+        if label == L.SECTION_HEADER and STOP.match(text):
+            break
+        if label in (L.TITLE, L.SECTION_HEADER, L.TEXT, L.PARAGRAPH, L.LIST_ITEM) and text and not JUNK.match(text):
+            text = re.sub(r"(?<=[a-z)])\d+(?:[,–-]\d+)*(?=[\s.,;:)]|$)", "", text)  # glued citation numbers
+            locs = [(pv.page_no - 1, pymupdf.Rect(*pv.bbox.to_top_left_origin(doc.pages[pv.page_no].size.height).as_tuple()),
+                     len(text) / len(item.prov)) for pv in item.prov]
+            out.append((text + "\n" if label in (L.TITLE, L.SECTION_HEADER) else text, locs))
+    if not DOCLING_OK.exists():  # the packed app may sit in a read-only folder
+        DOCLING_OK.parent.mkdir(parents=True, exist_ok=True)
+        DOCLING_OK.touch()
+    return out
+
+
+def from_pdf(path, vision=False):
+    return "\n".join(t for t, _ in (pdf_paragraphs_vision if vision else pdf_paragraphs)(path))
+
+
+def from_html(src):
+    from bs4 import BeautifulSoup
+    if src.lower().endswith((".html", ".htm")):
+        html = open(src, encoding="utf-8").read()
+    else:
+        import requests
+        html = requests.get(src, headers={"User-Agent": "Mozilla/5.0"}, timeout=30).text
+    soup = BeautifulSoup(html, "html.parser")
+    for t in soup.select("sup, figure, table, script, style, .c-article-section__figure, .c-article-equation"):
+        t.decompose()
+    h1 = soup.select_one("h1")
+    out = [h1.get_text(" ", strip=True)] if h1 else []
+    for sec in soup.select("section[data-title]") or [soup.select_one("article") or soup.body]:
+        name = sec.get("data-title", "")
+        if STOP.match(name):
+            break
+        out += [name if name != "Main" else ""] + [p.get_text(" ", strip=True) for p in sec.find_all("p")]
+    return "\n".join(filter(None, out))
+
+
+OBSIDIAN = [  # Obsidian syntax that a normal Markdown parser does not know
+    (r"\A---\n.*?\n---\n", ""), (r"%%.*?%%", ""), (r"!\[\[[^\]]*\]\]", ""),  # properties, comments, embeds
+    (r"\[\[(?:[^\]|]*\|)?([^\]|]*)\]\]", r"\1"), (r"(?m)^(>\s*)\[!\w+\][+-]?[ \t]*(.*)$", r"\1\2\n>"),  # links, callouts
+    (r"(?m)^\[\^[^\]]+\]:.*$", ""), (r"\[\^[^\]]+\]", ""), (r"==(.+?)==", r"\1"),  # footnotes, highlights
+    (r"\$\$.*?\$\$", ""), (r"\$(?=\S)[^$\n]*\S\$(?!\d)|\$\S\$(?!\d)", ""),  # formulas
+]
+
+
+def markdown_paragraphs(path):
+    """[(text, is_heading), ...] of a note. Code, tables, formulas and sections such as References are left out."""
+    from bs4 import BeautifulSoup
+    from marko.ext.gfm import gfm
+    source = Path(path).read_text(encoding="utf-8")
+    code = re.compile(r"^(```|~~~).*?^\1[^\n]*$", re.S | re.M)
+    source = code.sub("", source)  # first, so the rules below cannot match inside code
+    for pattern, replacement in OBSIDIAN:
+        source = re.sub(pattern, replacement, source, flags=re.S if ".*?" in pattern else 0)
+    soup = BeautifulSoup(gfm(source), "html.parser")
+    for tag in soup.select("pre, table, sup, img, script, style"):
+        tag.decompose()
+    out, skipped_level = [], None
+    for tag in soup.find_all(["h1", "h2", "h3", "h4", "h5", "h6", "p", "li"]):
+        # list items hold their text directly, inner lists and paragraphs come later in the loop
+        parts = [c for c in tag.children if c.name not in ("ul", "ol", "p", "input")]
+        text = clean(" ".join("".join(c.get_text() if c.name else str(c) for c in parts).split()))
+        is_heading = tag.name[0] == "h"
+        if is_heading:
+            level = int(tag.name[1])
+            if skipped_level is None or level <= skipped_level:
+                skipped_level = level if STOP.match(text) else None
+        if text and skipped_level is None and not CAPTION.match(text):
+            out.append((text, is_heading))
+    return out
+
+
+def is_markdown(path):
+    return path.lower().endswith((".md", ".markdown"))
+
+
+def read_text(source, vision=False):
+    """Cleaned text of any supported source."""
+    if source.lower().endswith(".pdf"):
+        return clean(from_pdf(source, vision))
+    if is_markdown(source):
+        return "\n".join(text for text, _ in markdown_paragraphs(source))
+    return clean(from_html(source))
+
+
+def local_voices(default=()):
+    return sorted(p.stem for p in (MODELS / "voices").glob("[ab][fm]_*.pt")) or list(default)
+
+
+def fetch_models():
+    """Download the Kokoro model and all voices into ./models once. Later runs read the local files."""
+    if not _local() or not (MODELS / "config.json").exists():
+        from huggingface_hub import snapshot_download
+        snapshot_download(REPO, local_dir=MODELS, allow_patterns=["config.json", "*.pth", "voices/*.pt"])
+    return local_voices()
+
+
+_kmodel, _pipes = None, {}
+
+
+def get_pipeline(lang):
+    """lang 'a' American or 'b' British. One shared model loaded from ./models (NVIDIA or Apple GPU when available)."""
+    global _kmodel
+    if lang not in _pipes:
+        import torch
+        from kokoro import KModel, KPipeline
+        if _kmodel is None:
+            fetch_models()
+            _kmodel = KModel(repo_id=REPO, config=str(MODELS / "config.json"), model=str(next(MODELS.glob("*.pth")))).eval()
+            if torch.cuda.is_available():
+                _kmodel.to("cuda")
+            elif torch.backends.mps.is_available():
+                _kmodel.to("mps")
+        _pipes[lang] = KPipeline(lang_code=lang, repo_id=REPO, model=_kmodel)
+    return _pipes[lang]
+
+
+def use_cpu():
+    _kmodel is not None and _kmodel.to("cpu")
+
+
+def say_parts(text, voice, speed=1.0):
+    """Yield (audio, [(word, start_seconds), ...]) part by part, so playing can start before a long paragraph is finished."""
+    f = MODELS / "voices" / f"{voice}.pt"
+    for part in get_pipeline(voice[0])(text, voice=str(f) if f.exists() else voice, speed=speed, split_pattern=r"\n+"):
+        if part.audio is not None:
+            words = [(token.text, token.start_ts) for token in part.tokens or [] if token.start_ts is not None]
+            yield part.audio.cpu().numpy().astype(np.float32), words
+
+
+def norm(w):
+    return re.sub(r"(?<=[a-z])\d+$", "", re.sub(r"[^a-z0-9]", "", w.lower()))  # drop glued citation digits
+
+
+def word_times(page_words, spoken, duration):
+    """Start time of every word on the page, from the words spoken so far. Words not reached yet get infinity."""
+    times = [None] * len(page_words)
+    spoken = [(norm(w), t) for w, t in spoken if norm(w)]
+    matcher = difflib.SequenceMatcher(None, [w for w, _ in spoken], [norm(w) for w in page_words], autojunk=False)
+    for m in matcher.get_matching_blocks():
+        for k in range(m.size):
+            times[m.b + k] = spoken[m.a + k][1]
+    known = [k for k, t in enumerate(times) if t is not None]
+    if not known:  # no timestamps: spread by word length
+        n = np.cumsum([0] + [len(w) + 1 for w in page_words])
+        return list(duration * n[:-1] / n[-1])
+    xs = np.interp(range(len(times)), known, [times[k] for k in known], right=np.inf)  # unmatched: between neighbours
+    return list(np.maximum.accumulate(xs))
+
+
+def warm_up(voice):
+    """Load the model and say one word. If the GPU cannot run it, continue on the CPU."""
+    try:
+        list(say_parts("Ready.", voice))
+    except Exception:
+        use_cpu()
+        list(say_parts("Ready.", voice))
+
+
+def speak(text, out, voice, speed):
+    warm_up(voice)
+    q, chunks = queue.Queue(), []
+
+    def play():
+        with sd.OutputStream(samplerate=SR, channels=1, dtype="float32") as s:
+            while (a := q.get()) is not None:
+                s.write(a.reshape(-1, 1))
+
+    t = threading.Thread(target=play, daemon=True)
+    t.start()
+    try:
+        for a, _ in say_parts(text, voice, speed):
+            chunks.append(a)
+            q.put(a)
+    except KeyboardInterrupt:
+        with q.mutex:
+            q.queue.clear()
+    finally:
+        q.put(None)
+        t.join()
+        if chunks:
+            sf.write(out, np.concatenate(chunks), SR, format="MP3")
+            print(f"saved {out}")
+
+
+def serve():
+    """Speech for the Obsidian plugin: one JSON request per input line, one JSON answer per audio part."""
+    answers = os.fdopen(os.dup(1), "w", encoding="utf-8")
+    os.dup2(2, 1)  # library messages must not mix with the answers
+    requests, newest = queue.Queue(), 0
+
+    def read():
+        nonlocal newest
+        for line in sys.stdin:
+            request = json.loads(line)
+            newest = request["play"]  # a newer play cancels the older one
+            requests.put(request)
+        requests.put(None)
+
+    def answer(**fields):
+        print(json.dumps(fields), file=answers, flush=True)
+
+    warm_up("af_heart")
+    answer(voices=local_voices(), skipped_headings=STOP.pattern)
+    threading.Thread(target=read, daemon=True).start()
+    while (request := requests.get()) is not None:
+        play, block, text = request["play"], request["block"], request["text"]
+        spoken, length = [], 0.0
+        speech = "" if CAPTION.match(text) else clean(text)
+        try:
+            for audio, words in say_parts(speech, request["voice"], request["speed"]) if speech else []:
+                if play != newest:
+                    break
+                spoken += [(word, length + start) for word, start in words]
+                offset, length = length, length + len(audio) / SR
+                times = [round(t, 3) if np.isfinite(t) else None for t in word_times(text.split(), spoken, length)]
+                samples = (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes()
+                answer(play=play, block=block, offset=offset, times=times, audio=base64.b64encode(samples).decode())
+            answer(play=play, block=block, finished=True)
+        except Exception as error:
+            answer(play=play, block=block, error=str(error))
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("src", nargs="?", help="PDF, Markdown or saved .html path, or article URL")
+    ap.add_argument("-o", "--out", default="paper.mp3")
+    ap.add_argument("--voice", default="af_heart")
+    ap.add_argument("--speed", type=float, default=1.0)
+    ap.add_argument("--vision", action="store_true", help="PDF layout by vision model (docling)")
+    ap.add_argument("--dry", action="store_true", help="print cleaned text only")
+    ap.add_argument("--serve", action="store_true", help="speech for the Obsidian plugin")
+    a = ap.parse_args()
+    if a.serve:
+        sys.exit(serve())
+    if not a.src:
+        ap.error("give a PDF, a Markdown file, an .html file or a URL")
+    text = read_text(a.src, a.vision)
+    print(text) if a.dry else speak(text, a.out, a.voice, a.speed)

@@ -1,0 +1,10 @@
+kokoro>=0.9.4
+torch<2.16  # 2.16 removed torch.jit.script, still used by a kokoro dependency
+soundfile>=0.12
+sounddevice
+pymupdf
+requests
+beautifulsoup4
+marko
+docling
+en_core_web_sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl

@@ -1,0 +1,7 @@
+models/
+build/
+dist/
+__pycache__/
+*.mp3
+.DS_Store
+._*
