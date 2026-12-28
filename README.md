@@ -1,6 +1,6 @@
 # Text Reader
 
-Paper Reader is a desktop app that reads academic papers, books and Markdown notes aloud on your own computer. It marks the paragraph, the line and the word that is being spoken. It speaks English with [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) and Turkish with [Piper voices](https://huggingface.co/rhasspy/piper-voices).
+Paper Reader is a desktop app that reads academic papers, books and Markdown notes aloud on your own computer. It marks the paragraph, the line and the word that is being spoken. It speaks English with [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) and Turkish with [Supertonic 3](https://github.com/supertone-inc/supertonic) or [Piper voices](https://huggingface.co/rhasspy/piper-voices).
 
 ![Paper Reader with a PDF](images/app_light.png)
 
@@ -13,7 +13,7 @@ Paper Reader is a desktop app that reads academic papers, books and Markdown not
 - Section list, time left, zoom, highlight colours and dark mode
 - Remembers the last position, voice and speed for each paper
 - Sees if a text is English or Turkish and picks a fitting voice
-- Saves the speech as MP3, for books as one file per chapter
+- Saves the speech as MP3, for books as one file or one file per chapter
 - Works offline after the models are downloaded. Only article URLs need internet.
 
 | Dark pages | Markdown note |
@@ -95,7 +95,7 @@ Code, tables and formulas are skipped. Sections such as Methods and References a
 
 ## Books
 
-EPUB books show their chapters in the section list. Copy protected (DRM) books cannot be opened. The Turkish voices give no exact word times, so the marked word can be slightly early or late.
+EPUB books show their chapters in the section list. Copy protected (DRM) books cannot be opened. The Turkish voices `tr_female_1` to `tr_male_5` sound more natural, and `tr_fahrettin` and `tr_fettah` are faster. They give no exact word times, so the marked word can be slightly early or late.
 
 ## Models
 
@@ -105,8 +105,11 @@ The model files are not in this repository. They are downloaded from their offic
 |---|---|---|---|---|
 | Kokoro-82M with voices | [hexgrad/Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) on Hugging Face | `download_models.py` or the first start | `models/Kokoro-82M` | Apache 2.0 |
 | Docling layout model (heron) | [docling-project/docling-layout-heron](https://huggingface.co/docling-project/docling-layout-heron) on Hugging Face | `download_models.py` | `models/docling` | Apache 2.0 |
+| Supertonic 3, ten Turkish voices | [sherpa-onnx releases](https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models) on GitHub | `download_models.py` or the first start | `models/supertonic` | Model Open RAIL-M, code MIT |
 | Turkish Piper voices fahrettin and fettah | [rhasspy/piper-voices](https://huggingface.co/rhasspy/piper-voices) on Hugging Face | `download_models.py` or the first start | `models/piper` | Collection MIT, voice recordings CC0 |
 | en_core_web_sm 3.8.0 | [explosion/spacy-models](https://github.com/explosion/spacy-models/releases/tag/en_core_web_sm-3.8.0) on GitHub | `requirements.txt` | The conda environment | MIT |
+
+**Limits of the Supertonic model.** The [BigScience Open RAIL-M licence](https://www.licenses.ai/blog/2022/8/26/bigscience-open-rail-m-license) is free of charge, but it forbids some uses. For example, you may not imitate a person without consent, and you may not share machine-made speech without saying so. If you pass the model on, also inside an app, you must pass on these limits. The makers have ended the project, so there are no updates.
 
 **Credits.** The Kokoro authors list two Creative Commons datasets in their training data, [Koniwa](https://github.com/koniwa/koniwa) (CC BY 3.0) and SIWIS (CC BY 4.0). See the [model page](https://huggingface.co/hexgrad/Kokoro-82M) and its [voice list](https://huggingface.co/hexgrad/Kokoro-82M/blob/main/VOICES.md).
 
@@ -130,6 +133,7 @@ This repository contains only its own source code. The software and models below
 | [spaCy](https://github.com/explosion/spaCy) and en_core_web_sm | Text analysis | MIT |
 | Marko, Beautiful Soup, sounddevice | Markdown, web pages, sound | MIT |
 | [ONNX Runtime](https://github.com/microsoft/onnxruntime) | Running the Turkish voices | MIT |
+| [Supertonic](https://github.com/supertone-inc/supertonic) | The way its model is run follows this code | MIT, Copyright (c) 2025 Supertone Inc. |
 | NumPy, SciPy, SoundFile | Audio data | BSD |
 
 An app that you build contains these packages. If you share such an app, follow their licences too. On Linux, a build with the NVIDIA version of PyTorch also contains proprietary NVIDIA libraries, so do not share that build without checking the NVIDIA terms.

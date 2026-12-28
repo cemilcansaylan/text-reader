@@ -9,12 +9,17 @@ REPO = "hexgrad/Kokoro-82M"
 MODELS = Path(__file__).resolve().parent / "models" / "Kokoro-82M"  # model + voices, next to this script
 TURKISH_REPO = "rhasspy/piper-voices"  # Kokoro has no Turkish
 TURKISH = MODELS.parent / "piper"
+SUPERTONIC = MODELS.parent / "supertonic"  # Turkish voices that sound more natural, but are slower than Piper
+SUPERTONIC_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/"
+                  "sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2")
+SUPERTONIC_VOICES = [f"tr_{kind}_{n}" for kind in ("female", "male") for n in range(1, 6)]  # in the order of its voice file
 DOCLING_OK = MODELS.parent / ".docling_ok"  # written after docling's models are cached
 DOCLING = MODELS.parent / "docling"  # filled by download_models.py, packed into the app
 
 
 def _local():
-    return bool(list(MODELS.glob("*.pth")) and list(MODELS.glob("voices/*.pt")) and list(TURKISH.rglob("tr_*.onnx")))
+    return bool(list(MODELS.glob("*.pth")) and list(MODELS.glob("voices/*.pt")) and list(TURKISH.rglob("tr_*.onnx"))
+                and (SUPERTONIC / "voice.bin").exists())
 
 
 # automatic: online only until everything is downloaded, then offline (no HF calls, no warning)
@@ -348,7 +353,8 @@ def read_text(source, vision=False):
 
 
 def local_voices(default=()):
-    turkish = sorted("tr_" + p.stem.split("-")[1] for p in TURKISH.rglob("tr_*.onnx"))
+    turkish = SUPERTONIC_VOICES if (SUPERTONIC / "voice.bin").exists() else []
+    turkish = turkish + sorted("tr_" + p.stem.split("-")[1] for p in TURKISH.rglob("tr_*.onnx"))
     return sorted(p.stem for p in (MODELS / "voices").glob("[ab][fm]_*.pt")) + turkish or list(default)
 
 
@@ -356,7 +362,19 @@ def matching_voice(voice, text):
     """The chosen voice, or the first voice of the right language if it cannot speak this text."""
     if is_turkish(text) == voice.startswith("tr_"):
         return voice
-    return "tr_fahrettin" if is_turkish(text) else "af_heart"
+    return "tr_female_5" if is_turkish(text) else "af_heart"
+
+
+def fetch_supertonic():
+    import io, tarfile
+    import requests
+    answer = requests.get(SUPERTONIC_URL, timeout=600)
+    answer.raise_for_status()
+    SUPERTONIC.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(fileobj=io.BytesIO(answer.content)) as archive:
+        files = [file for file in archive.getmembers() if file.isfile()]
+        for file in sorted(files, key=lambda file: file.name.endswith("voice.bin")):  # voice.bin last, it marks a full download
+            (SUPERTONIC / Path(file.name).name).write_bytes(archive.extractfile(file).read())
 
 
 def fetch_models():
@@ -365,6 +383,8 @@ def fetch_models():
         from huggingface_hub import snapshot_download
         snapshot_download(REPO, local_dir=MODELS, allow_patterns=["config.json", "*.pth", "voices/*.pt"])
         snapshot_download(TURKISH_REPO, local_dir=TURKISH, allow_patterns=["tr/tr_TR/fahrettin/*", "tr/tr_TR/fettah/*"])
+        if not (SUPERTONIC / "voice.bin").exists():
+            fetch_supertonic()
     return local_voices()
 
 
@@ -392,7 +412,7 @@ def use_cpu():
     _kmodel is not None and _kmodel.to("cpu")
 
 
-def get_turkish(voice):
+def get_piper(voice):
     """(speech model, its settings, text to phonemes) of a Piper voice."""
     if voice not in _turkish:
         import onnxruntime
@@ -405,10 +425,18 @@ def get_turkish(voice):
     return _turkish[voice]
 
 
-def say_turkish(text, voice, speed):
+def with_word_times(audio, text):
+    """The Turkish models give no word times, so they are spread by word length."""
+    words = text.split()
+    starts = np.cumsum([0] + [len(word) + 1 for word in words]) / (len(text) + 1) * len(audio) / SR
+    audio = (0.7 * audio / max(np.abs(audio).max(), 0.01)).astype(np.float32)  # about as loud as Kokoro
+    return np.concatenate([audio, np.zeros(SR // 5, np.float32)]), list(zip(words, starts.tolist()))
+
+
+def say_piper(text, voice, speed):
     """Same output as say_parts, one sentence at a time."""
     from scipy.signal import resample_poly
-    model, settings, phonemes = get_turkish(voice)
+    model, settings, phonemes = get_piper(voice)
     ids, scales = settings["phoneme_id_map"], settings["inference"]
     for sentence in re.split(r"(?<=[.!?…])\s+|\n+", text):
         if not re.search(r"\w", sentence):
@@ -423,18 +451,71 @@ def say_turkish(text, voice, speed):
             "input": numbers, "input_lengths": np.array([numbers.shape[1]], dtype=np.int64),
             "scales": np.array([scales["noise_scale"], scales["length_scale"] / speed, scales["noise_w"]], dtype=np.float32),
         })[0].squeeze()
-        audio = resample_poly(audio, 160, 147)  # from 22050 to 24000 samples a second
-        audio = (0.7 * audio / max(np.abs(audio).max(), 0.01)).astype(np.float32)  # about as loud as Kokoro
-        # Piper gives no word times, so they are spread by word length
-        words = sentence.split()
-        starts = np.cumsum([0] + [len(word) + 1 for word in words]) / (len(sentence) + 1) * len(audio) / SR
-        yield np.concatenate([audio, np.zeros(SR // 5, np.float32)]), list(zip(words, starts.tolist()))
+        yield with_word_times(resample_poly(audio, 160, 147), sentence)  # from 22050 to 24000 samples a second
+
+
+def get_supertonic():
+    """(models, number of every letter, voice styles for the sound, voice styles for the length)"""
+    if "supertonic" not in _turkish:
+        import onnxruntime
+        models = {name: onnxruntime.InferenceSession(str(SUPERTONIC / f"{name}.int8.onnx"), providers=["CPUExecutionProvider"])
+                  for name in ("duration_predictor", "text_encoder", "vector_estimator", "vocoder")}
+        letters = np.fromfile(SUPERTONIC / "unicode_indexer.bin", dtype=np.int32)
+        styles = np.fromfile(SUPERTONIC / "voice.bin", dtype=np.float32, offset=48)  # after six numbers with the shapes
+        _turkish["supertonic"] = models, letters, styles[:128000].reshape(10, 50, 256), styles[128000:].reshape(10, 8, 16)
+    return _turkish["supertonic"]
+
+
+def short_texts(text, longest=200):
+    """Whole sentences together up to the given length. Only longer sentences are cut, at a comma."""
+    pieces = []
+    for sentence in re.split(r"(?<=[.!?…])\s+|\n+", text):
+        pieces += re.split(r"(?<=[,;:])\s+", sentence) if len(sentence) > longest + 100 else [sentence]
+    current = ""
+    for piece in pieces:
+        if current and len(current) + len(piece) > longest:
+            yield current
+            current = ""
+        current = f"{current} {piece}".strip()
+    if current:
+        yield current
+
+
+def say_supertonic(text, voice, speed, steps=10):
+    """Same output as say_parts, a few sentences at a time. More steps sound better and take longer."""
+    from scipy.signal import resample_poly
+    models, letters, sound_styles, length_styles = get_supertonic()
+    n = SUPERTONIC_VOICES.index(voice)
+    sound_style, length_style = sound_styles[n:n + 1], length_styles[n:n + 1]
+    for short_text in short_texts(text):
+        if not re.search(r"\w", short_text):
+            continue
+        spoken = re.sub("[–—‑]", "-", short_text)
+        spoken = re.sub("[“”«»]", '"', re.sub("[‘’`´]", "'", re.sub(r"[_|/#\[\]<>]", " ", spoken)))
+        spoken = unicodedata.normalize("NFKD", " ".join(spoken.split()))
+        if spoken[-1] not in ".!?;:,'\")…":
+            spoken += "."
+        numbers = [int(letters[ord(c)]) for c in f"<tr>{spoken}</tr>" if ord(c) < len(letters)]
+        numbers = np.array([[number for number in numbers if number >= 0]], dtype=np.int64)
+        text_mask = np.ones((1, 1, numbers.shape[1]), dtype=np.float32)
+        seconds = models["duration_predictor"].run(None, {
+            "text_ids": numbers, "style_dp": length_style, "text_mask": text_mask})[0].item() / speed
+        meaning = models["text_encoder"].run(None, {"text_ids": numbers, "style_ttl": sound_style, "text_mask": text_mask})[0]
+        frames = int(np.ceil(seconds * 44100 / 3072))  # the model makes 3072 samples at a time
+        sound = np.random.randn(1, 144, frames).astype(np.float32)
+        for step in range(steps):  # from noise to speech
+            sound = models["vector_estimator"].run(None, {
+                "noisy_latent": sound, "text_emb": meaning, "style_ttl": sound_style, "text_mask": text_mask,
+                "latent_mask": np.ones((1, 1, frames), dtype=np.float32),
+                "current_step": np.array([step], dtype=np.float32), "total_step": np.array([steps], dtype=np.float32)})[0]
+        audio = models["vocoder"].run(None, {"latent": sound})[0].squeeze()[:int(seconds * 44100)]
+        yield with_word_times(resample_poly(audio, 80, 147), short_text)  # from 44100 to 24000 samples a second
 
 
 def say_parts(text, voice, speed=1.0):
     """Yield (audio, [(word, start_seconds), ...]) part by part, so playing can start before a long paragraph is finished."""
     if voice.startswith("tr_"):
-        yield from say_turkish(text, voice, speed)
+        yield from (say_supertonic if voice in SUPERTONIC_VOICES else say_piper)(text, voice, speed)
         return
     f = MODELS / "voices" / f"{voice}.pt"
     for part in get_pipeline(voice[0])(text, voice=str(f) if f.exists() else voice, speed=speed, split_pattern=r"\n+"):
@@ -541,7 +622,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("src", nargs="?", help="PDF, Markdown, EPUB or saved .html path, or article URL")
     ap.add_argument("-o", "--out", default="paper.mp3")
-    ap.add_argument("--voice", help="default: af_heart, or tr_fahrettin for Turkish text")
+    ap.add_argument("--voice", help="default: af_heart, or tr_female_5 for Turkish text")
     ap.add_argument("--speed", type=float, default=1.0)
     ap.add_argument("--vision", action="store_true", help="PDF layout by vision model (docling)")
     ap.add_argument("--dry", action="store_true", help="print cleaned text only")

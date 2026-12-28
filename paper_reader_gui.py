@@ -796,8 +796,12 @@ class App(tk.Tk):
             self.write_state()
 
     def mp3_files(self):
-        """[(file, first paragraph, end), ...] to save. A book gets one file per chapter, everything else one file."""
-        if not is_epub(self.source):
+        """[(file, first paragraph, end), ...] to save. For a book you choose between one file and one file per chapter."""
+        by_chapter = is_epub(self.source) and messagebox.askyesnocancel(
+            "Save MP3", "Save one MP3 per chapter?\n\nYes saves one file per chapter.\nNo saves the whole book in one file.")
+        if by_chapter is None:  # cancelled
+            return []
+        if not by_chapter:
             path = filedialog.asksaveasfilename(defaultextension=".mp3", filetypes=[("MP3", "*.mp3")])
             return [(Path(path), 0, len(self.items))] if path else []
         parent = filedialog.askdirectory(title="Folder for the chapter files")
