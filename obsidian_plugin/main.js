@@ -1,6 +1,6 @@
-// Reads the open Markdown note aloud. The Paper Reader app cleans the text and makes the speech.
-const { MarkdownRenderer, MarkdownView, Notice, Plugin, PluginSettingTab, Setting, Component, Menu, setIcon } = require("obsidian");
-const { spawn } = require("child_process");
+// Reads the open Markdown note or PDF paper aloud. The Paper Reader app cleans the text and makes the speech.
+const { FileView, MarkdownRenderer, MarkdownView, Notice, Plugin, PluginSettingTab, Setting, Component, Menu, loadPdfJs, setIcon } = require("obsidian");
+const { execFile, spawn } = require("child_process");
 const { existsSync } = require("fs");
 const { homedir } = require("os");
 const { createInterface } = require("readline");
@@ -12,6 +12,8 @@ const CHARACTERS_PER_SECOND = 14; // measured with Kokoro at speed 1.0
 const SPEEDS = [0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5];
 const READABLE_BLOCKS = ["heading", "paragraph", "list", "blockquote", "callout"];
 const NOT_SPOKEN = "sup, table, pre, script, style, figure, button, mjx-container, .math, .internal-embed, .image-embed, .callout-icon";
+const LONGEST_HEADING = 150; // characters
+const SHORTEST_PHRASE = 20; // letters that are enough to find a place in a PDF
 const DEFAULT_SETTINGS = {
   program: "/Applications/PaperReader.app/Contents/MacOS/paper-reader-cli",
   voice: "af_heart",
@@ -51,6 +53,68 @@ function wordRange(first, last = first) {
   range.setStart(first.node, first.start);
   range.setEnd(last.endNode, last.end);
   return range;
+}
+
+/** Only letters and digits, because the app changes spaces, hyphens and signs in the text of a PDF. */
+function lettersOf(text) {
+  return text.normalize("NFKD").toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+}
+
+/** The letters of every page in one string, and the place in it where each page starts. */
+async function readPdfLetters(data) {
+  const pdfjs = await loadPdfJs();
+  const pdf = await pdfjs.getDocument({ data }).promise;
+  const pageStarts = [];
+  let letters = "";
+  for (let number = 1; number <= pdf.numPages; number++) {
+    const page = await pdf.getPage(number);
+    const content = await page.getTextContent();
+    pageStarts.push(letters.length);
+    letters += lettersOf(content.items.map((item) => item.str ?? "").join(" "));
+  }
+  await pdf.destroy();
+  return { letters, pageStarts };
+}
+
+/** Only a phrase of several words may jump over a caption or to another page. One word must be near. */
+function findWord(word, phrase, letters, position) {
+  const near = letters.slice(position, position + 13 * word.length).indexOf(word);
+  const next = near === 0 || (word.length >= 5 && near > 0 && near <= 12); // only a citation number lies between
+  if (next) return position + near;
+  if (phrase.length >= SHORTEST_PHRASE) {
+    const ahead = letters.indexOf(phrase, position);
+    const place = ahead < 0 ? letters.indexOf(phrase) : ahead;
+    if (place >= 0) return place;
+  }
+  return near < 0 ? -1 : position + near;
+}
+
+/** Finds each word in the letters of the PDF. A word that the app changed, such as a unit, gets null. */
+function placeWords(words, letters, from) {
+  const places = [];
+  let position = from;
+  words.map(lettersOf).forEach((word, i, all) => {
+    const start = word ? findWord(word, all.slice(i, i + 8).join(""), letters, position) : -1;
+    places.push(start < 0 ? null : { start, end: start + word.length });
+    if (start >= 0) position = start + word.length;
+  });
+  return places;
+}
+
+/** The place in the document of every letter below an element. */
+function findLetters(element) {
+  const found = [];
+  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    let offset = 0;
+    for (const character of node.data) {
+      const end = offset + character.length;
+      for (const letter of lettersOf(character)) found.push({ node, letter, start: offset, end });
+      offset = end;
+    }
+  }
+  return found;
 }
 
 /** The Paper Reader program, running in the background. It sends one JSON answer per line. */
@@ -97,24 +161,32 @@ class NoteReader extends Component {
   }
 
   async open() {
-    const state = this.view.getState();
-    if (state.mode !== "preview") {
-      await this.view.setState({ ...state, mode: "preview" }, { history: false });
-    }
+    await this.prepareView();
     this.buildPlayer();
-    this.registerDomEvent(this.view.previewMode.containerEl, "wheel", () => this.setFollow(false));
+    this.registerDomEvent(this.view.contentEl, "wheel", () => this.setFollow(false));
     this.setStatus("Loading voice…");
     const program = await this.plugin.startProgram();
     this.skipped = new RegExp(program.skipped_headings, "i");
     this.blocks = await this.readBlocks();
+    if (this.plugin.reader !== this) return; // closed while the text was prepared
     if (!this.blocks.length) {
       this.setStatus("No text to read in this note");
       return;
     }
-    this.sample = this.blocks.map((block) => block.text).join(" ").slice(0, 5000); // shows the language of the note
-    const firstVisibleLine = this.view.previewMode.getScroll();
-    const visible = this.blocks.findIndex((block) => block.lastLine >= Math.floor(firstVisibleLine));
-    this.start(Math.max(visible, 0));
+    this.sample = this.blocks.map((block) => block.text).join(" ").slice(0, 5000); // shows the language of the text
+    this.start(Math.max(this.firstVisibleBlock(), 0));
+  }
+
+  async prepareView() {
+    const state = this.view.getState();
+    if (state.mode !== "preview") {
+      await this.view.setState({ ...state, mode: "preview" }, { history: false });
+    }
+  }
+
+  firstVisibleBlock() {
+    const firstVisibleLine = Math.floor(this.view.previewMode.getScroll());
+    return this.blocks.findIndex((block) => block.lastLine >= firstVisibleLine);
   }
 
   // --- text of the note ---
@@ -195,6 +267,7 @@ class NoteReader extends Component {
   }
 
   addSound({ block, offset, audio }) {
+    if (!this.soundEnd) this.showPlace(); // the first speech is ready
     const bytes = Buffer.from(audio, "base64");
     const buffer = this.sound.createBuffer(1, bytes.length / 2, SAMPLE_RATE);
     const samples = buffer.getChannelData(0);
@@ -273,15 +346,22 @@ class NoteReader extends Component {
       this.element = null; // Obsidian removed it while scrolling, look for it again
       return;
     }
+    this.markWord(this.words[this.spokenIndex(seconds)]);
+  }
+
+  spokenIndex(seconds) {
     const times = this.times.get(this.current) ?? [];
     let index = -1;
     while (index + 1 < times.length && times[index + 1] !== null && times[index + 1] <= seconds) index++;
-    const word = this.words[Math.max(index, 0)];
+    return Math.max(index, 0);
+  }
+
+  markWord(word) {
     if (!word || word === this.word) return;
     this.word = word;
     const range = wordRange(word);
     const top = range.getBoundingClientRect().top;
-    const line = this.words.filter((other) => Math.abs(wordRange(other).getBoundingClientRect().top - top) < 8);
+    const line = this.words.filter((other) => other && Math.abs(wordRange(other).getBoundingClientRect().top - top) < 8);
     CSS.highlights.set("paper-reader-line", new Highlight(wordRange(line[0], line[line.length - 1])));
     CSS.highlights.set("paper-reader-word", new Highlight(range));
     if (this.follow) this.scrollTo(range);
@@ -417,6 +497,110 @@ class NoteReader extends Component {
   }
 }
 
+/** Reads one PDF: the app finds the main text, and the plugin marks it on the pages. */
+class PdfReader extends NoteReader {
+  async prepareView() {} // a PDF has only one mode
+
+  async readBlocks() {
+    this.setStatus("Reading the PDF…");
+    const { app } = this.plugin;
+    const { letters, pageStarts } = await readPdfLetters(await app.vault.readBinary(this.view.file));
+    if (!letters) throw new Error("This PDF has no text, only images.");
+    this.letters = letters;
+    this.pageStarts = pageStarts;
+    const text = await this.readMainText(app.vault.adapter.getFullPath(this.view.file.path));
+    let section = "Start";
+    let position = 0;
+    return text.split("\n").filter((line) => line.trim()).map((line) => {
+      if (line.length < LONGEST_HEADING && !/[.!?:;,]$/.test(line)) section = line;
+      const places = placeWords(line.split(/\s+/), letters, position);
+      const found = places.filter(Boolean);
+      if (found.length) position = found[found.length - 1].end;
+      return { section, text: line, places, page: this.pageOf(found[0]?.start ?? position) };
+    });
+  }
+
+  /** The same cleaned text that the app reads, one paragraph per line. */
+  readMainText(path) {
+    return new Promise((resolve, reject) => {
+      const options = { maxBuffer: Infinity };
+      const program = execFile(this.plugin.programPath(), [path, "--dry"], options, (error, output, messages) =>
+        error ? reject(new Error(messages.trim().split("\n").pop() || error.message)) : resolve(output)
+      );
+      this.register(() => program.kill());
+    });
+  }
+
+  pageOf(position) {
+    return this.pageStarts.findLastIndex((start) => start <= position);
+  }
+
+  pageElement(page) {
+    return this.view.contentEl.querySelector(`.page[data-page-number="${page + 1}"]`);
+  }
+
+  firstVisibleBlock() {
+    const top = this.view.contentEl.getBoundingClientRect().top;
+    const pages = [...this.view.contentEl.querySelectorAll(".page[data-page-number]")];
+    const visible = pages.findIndex((page) => page.getBoundingClientRect().bottom > top + 100);
+    return this.blocks.findIndex((block) => block.page >= visible);
+  }
+
+  showBlock() {
+    this.clearMarks();
+    this.showPlace();
+    this.scrolledPage = null;
+    this.checkedParts = null;
+    this.showPage(this.blocks[this.current].page);
+  }
+
+  /** Obsidian draws only the pages near the visible one, so a far page is first scrolled into view. */
+  showPage(page) {
+    this.page = page;
+    this.words = [];
+    this.element = this.pageElement(page)?.querySelector(".textLayer");
+    const parts = this.element?.childElementCount ?? 0;
+    if (parts && parts === this.checkedParts) {
+      this.element = null; // nothing new was drawn since the last screen refresh
+      return;
+    }
+    this.checkedParts = parts;
+    const letters = this.element ? findLetters(this.element) : [];
+    const pageStart = this.pageStarts[page];
+    const pageLetters = this.letters.slice(pageStart, this.pageStarts[page + 1]);
+    if (!pageLetters || letters.map(({ letter }) => letter).join("") !== pageLetters) {
+      this.element = null; // the page is not drawn completely yet
+      if (this.follow && this.scrolledPage !== page) this.pageElement(page)?.scrollIntoView();
+      this.scrolledPage = page;
+      return;
+    }
+    this.checkedParts = null;
+    this.words = this.blocks[this.current].places.map((place) => {
+      if (!place || this.pageOf(place.start) !== page) return null;
+      const first = letters[place.start - pageStart];
+      const last = letters[place.end - 1 - pageStart];
+      return first && last && { node: first.node, start: first.start, endNode: last.node, end: last.end };
+    });
+  }
+
+  showWord(seconds) {
+    const index = this.spokenIndex(seconds);
+    const place = this.blocks[this.current].places[index];
+    if (!place) return;
+    const page = this.pageOf(place.start);
+    if (page !== this.page || !this.element?.isConnected) this.showPage(page);
+    this.markWord(this.words[index]);
+  }
+
+  scrollTo(range) {
+    const box = this.view.contentEl.getBoundingClientRect();
+    const top = range.getBoundingClientRect().top - box.top;
+    if (top < 0.1 * box.height || top > 0.75 * box.height) {
+      range.startContainer.parentElement.scrollIntoView({ block: "center", inline: "nearest", behavior: "smooth" });
+    }
+  }
+}
+
 class PaperReaderSettings extends PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
@@ -453,12 +637,12 @@ module.exports = class PaperReaderPlugin extends Plugin {
     this.voices = [this.settings.voice];
     this.playCount = 0;
     this.addSettingTab(new PaperReaderSettings(this.app, this));
-    this.addRibbonIcon("volume-2", "Read this note aloud", () => this.readNote());
+    this.addRibbonIcon("volume-2", "Read this note or PDF aloud", () => this.readNote());
     this.addCommand({
       id: "read-note",
-      name: "Read this note aloud",
+      name: "Read this note or PDF aloud",
       checkCallback: (checking) => {
-        const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+        const view = this.readableView();
         if (view && !checking) this.readNote();
         return Boolean(view);
       },
@@ -484,11 +668,22 @@ module.exports = class PaperReaderPlugin extends Plugin {
     this.registerEvent(this.app.workspace.on("file-open", () => this.closeIfNoteChanged()));
   }
 
+  readableView() {
+    const view = this.app.workspace.getActiveViewOfType(FileView);
+    return view instanceof MarkdownView || view?.getViewType() === "pdf" ? view : null;
+  }
+
+  programPath() {
+    const path = this.settings.program.replace(/^~/, homedir());
+    if (!existsSync(path)) throw new Error("Check the program path in the plugin settings.");
+    return path;
+  }
+
   async readNote() {
-    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
-    if (!view) return new Notice("Open a note first");
+    const view = this.readableView();
+    if (!view) return new Notice("Open a note or a PDF first");
     this.closeReader();
-    const reader = (this.reader = this.addChild(new NoteReader(this, view)));
+    const reader = (this.reader = this.addChild(view instanceof MarkdownView ? new NoteReader(this, view) : new PdfReader(this, view)));
     this.readerFile = view.file;
     try {
       await reader.open();
@@ -500,10 +695,8 @@ module.exports = class PaperReaderPlugin extends Plugin {
 
   async startProgram() {
     if (!this.program) {
-      const path = this.settings.program.replace(/^~/, homedir());
-      if (!existsSync(path)) throw new Error("Check the program path in the plugin settings.");
       const program = (this.program = new SpeechProgram(
-        path,
+        this.programPath(),
         (answer) => this.reader?.receive(answer),
         () => {
           if (this.program === program) this.program = null;

@@ -3,7 +3,7 @@
   "name": "Paper Reader for notes",
   "version": "1.0.0",
   "minAppVersion": "1.5.0",
-  "description": "Reads Markdown notes aloud with the Paper Reader app and marks the spoken word.",
+  "description": "Reads Markdown notes and PDF papers aloud with the Paper Reader app and marks the spoken word.",
   "author": "cemilcansaylan",
   "isDesktopOnly": true
 }

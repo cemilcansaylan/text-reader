@@ -62,7 +62,7 @@ An app runs only on the system type it was built on.
 
 ## Obsidian plugin
 
-The plugin reads the open note aloud in Reading view. It works on desktop only and uses the app for the speech.
+The plugin reads the open note aloud in Reading view. It also reads an open PDF and marks the words on its pages. It works on desktop only and uses the app for the speech.
 
 ![Obsidian plugin](images/obsidian_plugin.png)
 
