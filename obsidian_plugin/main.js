@@ -111,6 +111,7 @@ class NoteReader extends Component {
       this.setStatus("No text to read in this note");
       return;
     }
+    this.sample = this.blocks.map((block) => block.text).join(" ").slice(0, 5000); // shows the language of the note
     const firstVisibleLine = this.view.previewMode.getScroll();
     const visible = this.blocks.findIndex((block) => block.lastLine >= Math.floor(firstVisibleLine));
     this.start(Math.max(visible, 0));
@@ -175,7 +176,7 @@ class NoteReader extends Component {
     }
     const { voice, speed } = this.plugin.settings;
     this.waiting = true;
-    this.plugin.program.ask({ play: this.play, block: this.requested, text: this.blocks[this.requested].text, voice, speed });
+    this.plugin.program.ask({ play: this.play, block: this.requested, text: this.blocks[this.requested].text, voice, speed, sample: this.sample });
   }
 
   receive(answer) {

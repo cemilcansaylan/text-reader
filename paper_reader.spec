@@ -26,7 +26,7 @@ def program(name, other_script, console):
 
 window = program("PaperReader", "paper_reader", console=False)
 terminal = program("paper-reader-cli", "paper_reader_gui", console=True)
-models = Tree("models", prefix="models", excludes=[".cache", ".DS_Store"])
+models = Tree("models", prefix="models", excludes=[".cache", ".DS_Store", "._*"])
 folder = COLLECT(window, terminal, analysis.binaries, analysis.datas, models, name="PaperReader")
 if sys.platform == "darwin":
     BUNDLE(folder, name="PaperReader.app",

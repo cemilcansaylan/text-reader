@@ -1,4 +1,4 @@
-"""Local reader for academic papers and notes (PDF, Markdown, saved .html or article URL) -> speech (live + MP3).
+"""Local reader for academic papers, notes and books (PDF, Markdown, EPUB, saved .html or article URL) -> speech (live + MP3).
 pip install "kokoro>=0.9.4" soundfile sounddevice pymupdf requests beautifulsoup4   (+ docling for --vision)
 usage: python paper_reader.py paper.pdf -o paper.mp3   |   python paper_reader.py https://www.nature.com/articles/... --dry
 """
@@ -7,19 +7,21 @@ from pathlib import Path
 
 REPO = "hexgrad/Kokoro-82M"
 MODELS = Path(__file__).resolve().parent / "models" / "Kokoro-82M"  # model + voices, next to this script
+TURKISH_REPO = "rhasspy/piper-voices"  # Kokoro has no Turkish
+TURKISH = MODELS.parent / "piper"
 DOCLING_OK = MODELS.parent / ".docling_ok"  # written after docling's models are cached
 DOCLING = MODELS.parent / "docling"  # filled by download_models.py, packed into the app
 
 
 def _local():
-    return bool(list(MODELS.glob("*.pth")) and list(MODELS.glob("voices/*.pt")))
+    return bool(list(MODELS.glob("*.pth")) and list(MODELS.glob("voices/*.pt")) and list(TURKISH.rglob("tr_*.onnx")))
 
 
 # automatic: online only until everything is downloaded, then offline (no HF calls, no warning)
 os.environ["HF_HUB_OFFLINE"] = "1" if _local() and DOCLING_OK.exists() else "0"
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
-import argparse, base64, difflib, json, queue, re, sys, threading
+import argparse, base64, difflib, json, queue, re, sys, threading, unicodedata, warnings
 from collections import Counter
 
 import numpy as np
@@ -28,16 +30,18 @@ import soundfile as sf
 
 SR = 24000
 STOP = re.compile(r"^(references|methods|acknowledge?ments?|author contributions|competing interests|data availability|"
-                  r"code availability|additional information|extended data|supplementary information|online content|reporting summary)\b", re.I)
-CAPTION = re.compile(r"^(Extended Data |Supplementary )?(Fig\.?|Figure|Table)\s*\d+\s*[|.:]", re.I)
+                  r"code availability|additional information|extended data|supplementary information|online content|reporting summary|"
+                  r"kaynakça|kaynaklar|yöntem|yöntemler|teşekkür)\b", re.I)
+CAPTION = re.compile(r"^(Extended Data |Supplementary )?(Fig\.?|Figure|Table|Şekil|Tablo|Çizelge)\s*\d+\s*[|.:]", re.I)
 JUNK = re.compile(r"^(Article|Letter|Analysis|Resource|Brief Communication|Research Article|Original Article|This month|"
                   r"Check for updates|Received|Accepted|Revised|Published( online)?|e-mail|Correspondence|Open Access|"
                   r"Citation|Copyright|©|nature \w+)\b", re.I)
 PAREN = r"(?:[^()]|\([^()]*\))*"
+CITATION = r"\s*\([^()]*(?:et al\.|[A-Z][\w'’-]+,? (?:19|20)\d\d[a-z]?)[^()]*\)"  # (Smith et al., 2020)
 SUBS = [
     (r"\s*•\s*", "\n"), (r"\xad\s*", ""), (r"(\w)-\s+([a-z])", r"\1\2"),
-    (rf"\s*\({PAREN}\b(?:Figs?\.|Figures?|Tables?|Supplementary|Extended Data){PAREN}\)", ""),  # (Fig. 1a)
-    (r"\s*\([^()]*(?:et al\.|[A-Z][\w'’-]+,? (?:19|20)\d\d[a-z]?)[^()]*\)", ""),  # (Smith et al., 2020)
+    (rf"\s*\({PAREN}\b(?:Figs?\.|Figures?|Tables?|Supplementary|Extended Data|Şekil|Tablo|Çizelge){PAREN}\)", ""),  # (Fig. 1a)
+    (CITATION, ""),
     (r"\s*\[\d+(?:\s*[,–-]\s*\d+)*\]", ""), (r"https?://\S+|doi:\s*\S+", ""),  # [12], links
     (r"\b(?:Figs?\.|Figures?)\s*(\d+)[a-z]?(?:\([ivx]+\))?(?:\s*(?:[–,-]|and)\s*(?:(?:\d+[a-z]?|[a-z]\b)(?:\([ivx]+\))?|\([ivx]+\)))*", r"Figure \1"),
     (r"\bet al\.", "and colleagues"), (r"\be\.g\.,?", "for example"),
@@ -49,8 +53,18 @@ SUBS = [
 ]
 
 
-def clean(text):
+def is_turkish(text):
+    """More than one letter in a hundred is a letter that English does not have."""
+    return 100 * len(re.findall("[ğışĞİŞ]", text)) > len(text)
+
+
+def clean(text, is_book=False):
+    turkish = is_turkish(text)
     for pat, rep in SUBS:
+        if is_book and pat == CITATION:  # in a story, "(in June 1944)" is not a citation
+            continue
+        if turkish and re.search("[a-z]", rep):  # these rules write English words
+            continue
         text = re.sub(pat, rep, text)
     return "\n".join(l.strip() for l in text.splitlines() if len(l.strip()) > 3)
 
@@ -196,6 +210,12 @@ OBSIDIAN = [  # Obsidian syntax that a normal Markdown parser does not know
 ]
 
 
+def own_text(tag, inner):
+    """Text of a tag without the inner blocks, which are read on their own."""
+    parts = [c for c in tag.children if c.name not in inner]
+    return " ".join("".join(c.get_text() if c.name else str(c) for c in parts).split())
+
+
 def markdown_paragraphs(path):
     """[(text, is_heading), ...] of a note. Code, tables, formulas and sections such as References are left out."""
     from bs4 import BeautifulSoup
@@ -211,8 +231,7 @@ def markdown_paragraphs(path):
     out, skipped_level = [], None
     for tag in soup.find_all(["h1", "h2", "h3", "h4", "h5", "h6", "p", "li"]):
         # list items hold their text directly, inner lists and paragraphs come later in the loop
-        parts = [c for c in tag.children if c.name not in ("ul", "ol", "p", "input")]
-        text = clean(" ".join("".join(c.get_text() if c.name else str(c) for c in parts).split()))
+        text = clean(own_text(tag, ("ul", "ol", "p", "input")))
         is_heading = tag.name[0] == "h"
         if is_heading:
             level = int(tag.name[1])
@@ -227,17 +246,117 @@ def is_markdown(path):
     return path.lower().endswith((".md", ".markdown"))
 
 
+BOOK_HEADINGS = ["h1", "h2", "h3", "h4", "h5", "h6"]
+BOOK_BLOCKS = BOOK_HEADINGS + ["body", "main", "section", "article", "header", "footer", "hgroup", "nav", "div", "center", "blockquote",
+                               "figure", "figcaption", "address", "p", "ul", "ol", "li", "dl", "dt", "dd"]
+
+
+def epub_book(path):
+    """(title, paragraphs, [(first paragraph, chapter title), ...]) of an EPUB file, in reading order."""
+    import posixpath
+    from urllib.parse import unquote
+    from zipfile import ZipFile
+    from bs4 import BeautifulSoup, Comment, XMLParsedAsHTMLWarning
+    warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)  # the simple parser is enough and always installed
+    with ZipFile(path) as book:
+        def load(name):
+            return BeautifulSoup(book.read(name).decode("utf-8-sig", errors="replace"), "html.parser")
+
+        def load_xml(name):
+            source = book.read(name).decode("utf-8-sig", errors="replace")
+            return BeautifulSoup(re.sub(r"<(/?)[\w-]+:", r"<\1", source), "html.parser")  # <opf:item> and <item> are the same
+
+        def full_name(link, base):
+            name, _, place = unquote(link).partition("#")
+            return posixpath.normpath(posixpath.join(posixpath.dirname(base), name)), place
+
+        package_name = load_xml("META-INF/container.xml").find("rootfile")["full-path"]
+        package = load_xml(package_name)
+        files = {item["id"]: item for item in package.find_all("item")}
+        order = [files[ref["idref"]] for ref in package.find_all("itemref") if ref["idref"] in files and ref.get("linear") != "no"]
+        names = [full_name(item["href"], package_name)[0] for item in order if "nav" not in item.get("properties", "").split()]
+        if "META-INF/encryption.xml" in book.namelist():
+            locked = {unquote(tag["uri"]) for tag in load_xml("META-INF/encryption.xml").find_all("cipherreference")}
+            if locked & set(names):  # locked fonts alone do not matter
+                raise ValueError("This book is copy protected (DRM), so its text cannot be read.")
+
+        titles = {}  # (file, place in the file) -> chapter title, from the table of contents
+        for item in files.values():
+            is_contents = "nav" in item.get("properties", "").split()  # EPUB 3
+            if not is_contents and item.get("media-type") != "application/x-dtbncx+xml":  # EPUB 2
+                continue
+            name = full_name(item["href"], package_name)[0]
+            contents = load(name) if is_contents else load_xml(name)
+            if is_contents:
+                nav = contents.find("nav", attrs={"epub:type": "toc"}) or contents
+                links = [(a["href"], a.get_text(" ")) for a in nav.find_all("a", href=True)]
+            else:
+                links = [(point.find("content")["src"], point.find("text").get_text()) for point in contents.find_all("navpoint")]
+            for link, title in links:
+                titles.setdefault(full_name(link, name), " ".join(title.split()))
+
+        paragraphs, chapters = [], []
+        for name in names:
+            page = load(name)
+            for tag in page.select("table, pre, img, svg, math, script, style, head, aside, [role=doc-noteref], [role=doc-pagebreak]"):
+                tag.decompose()
+            for tag in page.find_all(attrs={"epub:type": re.compile("noteref|pagebreak|footnote|endnote")}):
+                tag.decompose()
+            for sup in page.find_all("sup"):
+                if sup.find("a") or re.fullmatch(r"[\d*†‡,\s]*", sup.get_text()):  # note marks, but not the "th" of 19th
+                    sup.decompose()
+            for comment in page.find_all(string=lambda string: isinstance(string, Comment)):
+                comment.extract()
+            for line_break in page.find_all("br"):
+                line_break.replace_with(" ")
+            chapter, last_block = titles.get((name, "")), None
+            for tag in page.find_all(True):
+                title = titles.get((name, tag.get("id") or tag.get("name")))
+                if title and last_block and tag.find_parent(BOOK_BLOCKS) is last_block:
+                    chapters.append((len(paragraphs) - 1, title))  # the mark is inside a heading that was just read
+                    continue
+                chapter = title or chapter
+                if tag.name not in BOOK_BLOCKS:
+                    continue
+                raw = own_text(tag, BOOK_BLOCKS)
+                if not re.search(r"\w", raw):
+                    continue
+                if not chapter and not titles and tag.name in BOOK_HEADINGS:  # no table of contents
+                    chapter = raw
+                if chapter:
+                    chapters.append((len(paragraphs), chapter))
+                    chapter = None
+                paragraphs.append(" ".join(clean(raw, is_book=True).split()) or raw)  # keeps short speech such as "No."
+                last_block = tag
+        title = package.find("title")
+        return " ".join(title.get_text().split()) if title else Path(path).stem, paragraphs, chapters
+
+
+def is_epub(path):
+    return path.lower().endswith(".epub")
+
+
 def read_text(source, vision=False):
     """Cleaned text of any supported source."""
     if source.lower().endswith(".pdf"):
         return clean(from_pdf(source, vision))
     if is_markdown(source):
         return "\n".join(text for text, _ in markdown_paragraphs(source))
+    if is_epub(source):
+        return "\n".join(epub_book(source)[1])
     return clean(from_html(source))
 
 
 def local_voices(default=()):
-    return sorted(p.stem for p in (MODELS / "voices").glob("[ab][fm]_*.pt")) or list(default)
+    turkish = sorted("tr_" + p.stem.split("-")[1] for p in TURKISH.rglob("tr_*.onnx"))
+    return sorted(p.stem for p in (MODELS / "voices").glob("[ab][fm]_*.pt")) + turkish or list(default)
+
+
+def matching_voice(voice, text):
+    """The chosen voice, or the first voice of the right language if it cannot speak this text."""
+    if is_turkish(text) == voice.startswith("tr_"):
+        return voice
+    return "tr_fahrettin" if is_turkish(text) else "af_heart"
 
 
 def fetch_models():
@@ -245,10 +364,11 @@ def fetch_models():
     if not _local() or not (MODELS / "config.json").exists():
         from huggingface_hub import snapshot_download
         snapshot_download(REPO, local_dir=MODELS, allow_patterns=["config.json", "*.pth", "voices/*.pt"])
+        snapshot_download(TURKISH_REPO, local_dir=TURKISH, allow_patterns=["tr/tr_TR/fahrettin/*", "tr/tr_TR/fettah/*"])
     return local_voices()
 
 
-_kmodel, _pipes = None, {}
+_kmodel, _pipes, _turkish = None, {}, {}
 
 
 def get_pipeline(lang):
@@ -272,8 +392,50 @@ def use_cpu():
     _kmodel is not None and _kmodel.to("cpu")
 
 
+def get_turkish(voice):
+    """(speech model, its settings, text to phonemes) of a Piper voice."""
+    if voice not in _turkish:
+        import onnxruntime
+        import misaki.espeak  # tells phonemizer where the packed eSpeak library is
+        from phonemizer.backend import EspeakBackend
+        file = next(TURKISH.rglob(f"tr_TR-{voice[3:]}-*.onnx"))
+        settings = json.loads(Path(f"{file}.json").read_text(encoding="utf-8"))
+        phonemes = EspeakBackend("tr", preserve_punctuation=True, with_stress=True, language_switch="remove-flags")
+        _turkish[voice] = onnxruntime.InferenceSession(str(file), providers=["CPUExecutionProvider"]), settings, phonemes
+    return _turkish[voice]
+
+
+def say_turkish(text, voice, speed):
+    """Same output as say_parts, one sentence at a time."""
+    from scipy.signal import resample_poly
+    model, settings, phonemes = get_turkish(voice)
+    ids, scales = settings["phoneme_id_map"], settings["inference"]
+    for sentence in re.split(r"(?<=[.!?…])\s+|\n+", text):
+        if not re.search(r"\w", sentence):
+            continue
+        sounds = unicodedata.normalize("NFD", phonemes.phonemize([sentence], strip=True)[0])
+        numbers = ids["^"] + ids["_"]  # start mark, and an empty sound after every sound
+        for sound in sounds:
+            if sound in ids:
+                numbers = numbers + ids[sound] + ids["_"]
+        numbers = np.array([numbers + ids["$"]], dtype=np.int64)
+        audio = model.run(None, {
+            "input": numbers, "input_lengths": np.array([numbers.shape[1]], dtype=np.int64),
+            "scales": np.array([scales["noise_scale"], scales["length_scale"] / speed, scales["noise_w"]], dtype=np.float32),
+        })[0].squeeze()
+        audio = resample_poly(audio, 160, 147)  # from 22050 to 24000 samples a second
+        audio = (0.7 * audio / max(np.abs(audio).max(), 0.01)).astype(np.float32)  # about as loud as Kokoro
+        # Piper gives no word times, so they are spread by word length
+        words = sentence.split()
+        starts = np.cumsum([0] + [len(word) + 1 for word in words]) / (len(sentence) + 1) * len(audio) / SR
+        yield np.concatenate([audio, np.zeros(SR // 5, np.float32)]), list(zip(words, starts.tolist()))
+
+
 def say_parts(text, voice, speed=1.0):
     """Yield (audio, [(word, start_seconds), ...]) part by part, so playing can start before a long paragraph is finished."""
+    if voice.startswith("tr_"):
+        yield from say_turkish(text, voice, speed)
+        return
     f = MODELS / "voices" / f"{voice}.pt"
     for part in get_pipeline(voice[0])(text, voice=str(f) if f.exists() else voice, speed=speed, split_pattern=r"\n+"):
         if part.audio is not None:
@@ -358,10 +520,11 @@ def serve():
     threading.Thread(target=read, daemon=True).start()
     while (request := requests.get()) is not None:
         play, block, text = request["play"], request["block"], request["text"]
+        voice = matching_voice(request["voice"], request.get("sample", text)) if text else ""
         spoken, length = [], 0.0
         speech = "" if CAPTION.match(text) else clean(text)
         try:
-            for audio, words in say_parts(speech, request["voice"], request["speed"]) if speech else []:
+            for audio, words in say_parts(speech, voice, request["speed"]) if speech else []:
                 if play != newest:
                     break
                 spoken += [(word, length + start) for word, start in words]
@@ -376,9 +539,9 @@ def serve():
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("src", nargs="?", help="PDF, Markdown or saved .html path, or article URL")
+    ap.add_argument("src", nargs="?", help="PDF, Markdown, EPUB or saved .html path, or article URL")
     ap.add_argument("-o", "--out", default="paper.mp3")
-    ap.add_argument("--voice", default="af_heart")
+    ap.add_argument("--voice", help="default: af_heart, or tr_fahrettin for Turkish text")
     ap.add_argument("--speed", type=float, default=1.0)
     ap.add_argument("--vision", action="store_true", help="PDF layout by vision model (docling)")
     ap.add_argument("--dry", action="store_true", help="print cleaned text only")
@@ -387,6 +550,6 @@ if __name__ == "__main__":
     if a.serve:
         sys.exit(serve())
     if not a.src:
-        ap.error("give a PDF, a Markdown file, an .html file or a URL")
+        ap.error("give a PDF, a Markdown file, an EPUB book, an .html file or a URL")
     text = read_text(a.src, a.vision)
-    print(text) if a.dry else speak(text, a.out, a.voice, a.speed)
+    print(text) if a.dry else speak(text, a.out, a.voice or matching_voice("af_heart", text), a.speed)

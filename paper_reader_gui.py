@@ -12,7 +12,8 @@ import pymupdf
 import sounddevice as sd
 import soundfile as sf
 
-from paper_reader import SR, clean, from_html, is_markdown, markdown_paragraphs, pdf_paragraphs, pdf_paragraphs_vision, word_times
+from paper_reader import (SR, clean, epub_book, from_html, is_epub, is_markdown, markdown_paragraphs, matching_voice,
+                          pdf_paragraphs, pdf_paragraphs_vision, word_times)
 
 VOICES = ["af_heart", "af_bella", "af_nicole", "am_michael", "am_fenrir", "bf_emma", "bm_george"]
 SPEEDS = [0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5]
@@ -44,6 +45,8 @@ def as_hex(color):
 
 def minutes(characters, speed):
     m = characters / CHARACTERS_PER_SECOND / speed / 60
+    if round(m) >= 60:
+        return f"{round(m) // 60} h {round(m) % 60} min"
     return "< 1 min" if m < 1 else f"{round(m)} min"
 
 
@@ -129,7 +132,7 @@ class App(tk.Tk):
     def build_top_bar(self):
         self.top = tk.Frame(self, padx=16, pady=10)
         self.top.pack(fill="x")
-        RoundButton(self.top, "Open paper", self.open_dialog, "Open a PDF, a Markdown note, a saved page or a URL", accent=True).pack(side="left")
+        RoundButton(self.top, "Open paper", self.open_dialog, "Open a PDF, an EPUB book, a Markdown note, a saved page or a URL", accent=True).pack(side="left")
         self.theme_button = RoundButton(self.top, self.theme, self.next_theme, "Light, dark, or dark with dark pages", width=100)
         self.theme_button.pack(side="right")
         self.color_button = RoundButton(self.top, self.color, self.next_color, "Highlight colour", width=74)
@@ -205,7 +208,7 @@ class App(tk.Tk):
 
     def color_below(self, x, y):
         """Colour of the page under a window position. Tk has no transparent corners, so they are painted with it."""
-        x, y = x + self.winfo_rootx() - self.view.winfo_rootx(), y + self.winfo_rooty() - self.view.winfo_rooty()
+        x, y = x + self.winfo_rootx() - self.area.winfo_rootx(), y + self.winfo_rooty() - self.area.winfo_rooty()
         if x < 0:
             return self.colors["side"]
         if not self.doc:
@@ -563,7 +566,7 @@ class App(tk.Tk):
         src = tk.StringVar(value=self.source)
 
         def browse():
-            name = filedialog.askopenfilename(parent=box, filetypes=[("Papers and notes", "*.pdf *.md *.markdown *.html *.htm")])
+            name = filedialog.askopenfilename(parent=box, filetypes=[("Papers, books and notes", "*.pdf *.epub *.md *.markdown *.html *.htm")])
             if name:
                 src.set(name)
 
@@ -571,7 +574,7 @@ class App(tk.Tk):
             box.destroy()
             self.load(src.get().strip())
 
-        tk.Label(box, text="PDF, Markdown note, saved page or article URL", background=c["bar"], foreground=c["text"], font=(FONT, 13)).grid(sticky="w")
+        tk.Label(box, text="PDF, EPUB book, Markdown note, saved page or article URL", background=c["bar"], foreground=c["text"], font=(FONT, 13)).grid(sticky="w")
         entry = tk.Entry(box, textvariable=src, width=56, font=(FONT, 13), background=c["side"], foreground=c["text"],
                          insertbackground=c["text"])
         entry.grid(row=1, column=0, pady=8, ipady=5)
@@ -604,6 +607,9 @@ class App(tk.Tk):
                     # a heading is the first line of a paragraph, the paper title at the start is not a section
                     sections = [(i, clean(t.split("\n")[0])) for i, (t, _, _) in enumerate(pairs) if "\n" in t and i > 1]
                     self.ui.put((self.show, source, items, sections, pymupdf.open(source)))
+                elif is_epub(source):
+                    title, paragraphs, chapters = epub_book(source)
+                    self.ui.put((self.show, source, [(text, []) for text in paragraphs], chapters, None, title))
                 elif is_markdown(source):
                     paragraphs = markdown_paragraphs(source)
                     sections = [(i, text) for i, (text, is_heading) in enumerate(paragraphs) if is_heading]
@@ -614,13 +620,14 @@ class App(tk.Tk):
                 self.ui.put((messagebox.showerror, "Load failed", str(e)))
         threading.Thread(target=job, daemon=True).start()
 
-    def show(self, source, items, sections, doc):
+    def show(self, source, items, sections, doc, title=None):
         self.source, self.items, self.doc, self.now, self.line, self.drawn, self.geo = source, items, doc, None, None, None, {}
         self.sections = ([] if sections and sections[0][0] == 0 else [(0, "Start")]) + sections
         last = self.state_file.get("papers", {}).get(source, {})
         self.cur = min(last.get("paragraph", 0), max(len(items) - 1, 0))
-        self.name.config(text=(items[0][0].splitlines()[0] if items else Path(source).name)[:110])
-        self.set_voice(last.get("voice", self.voice), last.get("speed", self.speed))
+        self.name.config(text=(title or (items[0][0].splitlines()[0] if items else Path(source).name))[:110])
+        sample = " ".join(text for text, _ in items[:200])
+        self.set_voice(matching_voice(last.get("voice", self.voice), sample), last.get("speed", self.speed))
         for w in self.area.winfo_children():
             w.pack_forget()
         if doc:
@@ -715,6 +722,8 @@ class App(tk.Tk):
         self.back.place_forget()
         self.cur = start
         self.play_button.set_text("pause")
+        if not self.doc:
+            self.text.yview(f"{start + 1}.0")
         self.show_place()
         texts, voice, speed, ready = [t for t, _ in self.items], self.voice, self.speed, queue.Queue(maxsize=PARTS_AHEAD)
 
@@ -786,22 +795,39 @@ class App(tk.Tk):
         if self.items:
             self.write_state()
 
+    def mp3_files(self):
+        """[(file, first paragraph, end), ...] to save. A book gets one file per chapter, everything else one file."""
+        if not is_epub(self.source):
+            path = filedialog.asksaveasfilename(defaultextension=".mp3", filetypes=[("MP3", "*.mp3")])
+            return [(Path(path), 0, len(self.items))] if path else []
+        parent = filedialog.askdirectory(title="Folder for the chapter files")
+        if not parent:
+            return []
+        folder = Path(parent) / re.sub(r"\W+", "_", Path(self.source).stem)
+        folder.mkdir(exist_ok=True)
+        ends = [first for first, _ in self.sections[1:]] + [len(self.items)]
+        return [(folder / f"{n:03}_{re.sub(r'\W+', '_', title)[:60]}.mp3", first, end)
+                for n, ((first, title), end) in enumerate(zip(self.sections, ends), 1)]
+
     def save(self):
         texts = [t for t, _ in self.items]
-        path = texts and filedialog.asksaveasfilename(defaultextension=".mp3", filetypes=[("MP3", "*.mp3")])
-        if not path:
+        files = self.mp3_files() if texts else []
+        if not files:
             return
         voice, speed = self.voice, self.speed
 
         def job():
             try:
-                with sf.SoundFile(path, "w", SR, 1, format="MP3") as mp3:
-                    for k, text in enumerate(texts, 1):
-                        self.ui.put((self.status, f"Saving {k} of {len(texts)}"))
-                        for audio, _ in self.parts(text, voice, speed):
-                            mp3.write(audio)
-                        mp3.write(GAP)
-                self.ui.put((self.status, f"Saved {Path(path).name}"))
+                for path, first, end in files:
+                    unfinished = path.with_suffix(".part")  # so a stopped chapter is not taken for a finished one
+                    with sf.SoundFile(unfinished, "w", SR, 1, format="MP3") as mp3:
+                        for k in range(first, end):
+                            self.ui.put((self.status, f"Saving {k + 1} of {len(texts)}"))
+                            for audio, _ in self.parts(texts[k], voice, speed):
+                                mp3.write(audio)
+                            mp3.write(GAP)
+                    unfinished.replace(path)
+                self.ui.put((self.status, f"Saved {files[0][0].name if len(files) == 1 else f'{len(files)} chapters'}"))
             except Exception as e:
                 self.ui.put((messagebox.showerror, "Save failed", str(e)))
         threading.Thread(target=job, daemon=True).start()
