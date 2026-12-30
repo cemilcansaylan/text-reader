@@ -172,7 +172,7 @@ class App(tk.Tk):
         self.player = tk.Canvas(self, width=PANEL_WIDTH, height=PANEL_HEIGHT, highlightthickness=0, cursor="fleur")
         self.speed_button = RoundButton(self.player, "1.0×", self.choose_speed, "Reading speed", 56, 44, flat=True)
         self.play_button = RoundButton(self.player, "play", self.toggle, "Play or pause (Space)", 48, 44, flat=True)
-        self.more_button = RoundButton(self.player, "more", self.show_more, "Voice and Save MP3", 48, 44, flat=True)
+        self.more_button = RoundButton(self.player, "more", self.show_more, "Voice, pronunciation and Save MP3", 48, 44, flat=True)
         buttons = [self.speed_button,
                    RoundButton(self.player, "previous", lambda: self.step(-1), "Previous paragraph", 48, 44, flat=True),
                    self.play_button,
@@ -245,21 +245,25 @@ class App(tk.Tk):
             mark = "✓ " if name == self.voice else "    "
             voices.add_command(label=mark + name, command=lambda name=name: self.set_voice(name, self.speed))
         menu.add_cascade(label="Voice", menu=voices)
+        menu.add_command(label="Pronunciation", command=self.edit_pronunciations)
         menu.add_command(label="Save MP3", command=self.save)
         menu.tk_popup(self.more_button.winfo_rootx(), self.more_button.winfo_rooty())
 
     def bind_keys(self):
-        typing = (tk.Entry, ttk.Entry)
         for key, act in (("<space>", self.toggle), ("<Next>", lambda: self.page_scroll(1)), ("<Prior>", lambda: self.page_scroll(-1)),
                          ("<Down>", lambda: self.page_scroll(0.1)), ("<Up>", lambda: self.page_scroll(-0.1)),
                          ("<Left>", lambda: self.step(-1)), ("<Right>", lambda: self.step(1))):
-            self.bind_all(key, lambda ev, act=act: None if isinstance(ev.widget, typing) else act())
+            self.bind_all(key, lambda ev, act=act: act() if self.in_window(ev.widget) else None)
         for modifier in ("Command", "Control") if sys.platform == "darwin" else ("Control",):
             self.bind_all(f"<{modifier}-o>", lambda _: self.open_dialog())
             self.bind_all(f"<{modifier}-equal>", lambda _: self.set_zoom(self.zoom + 0.1))
             self.bind_all(f"<{modifier}-plus>", lambda _: self.set_zoom(self.zoom + 0.1))
             self.bind_all(f"<{modifier}-minus>", lambda _: self.set_zoom(self.zoom - 0.1))
             self.bind_all(f"<{modifier}-Key-0>", lambda _: self.set_zoom(1.0))
+
+    def in_window(self, widget):
+        """False in the dialogs, where these keys are for typing."""
+        return isinstance(widget, tk.Misc) and widget.winfo_toplevel() is self
 
     def show_hint(self, button):
         self.hint.place_forget()
@@ -589,6 +593,31 @@ class App(tk.Tk):
         read_button.grid(row=2, column=1, sticky="e", pady=(8, 0))
         browse_button.draw()
         read_button.draw()
+
+    def edit_pronunciations(self):
+        c = self.colors
+        box = tk.Toplevel(self, background=c["bar"], padx=20, pady=18)
+        box.title("Pronunciation")
+        box.colors, box.show_hint = c, lambda _: None  # the drawn buttons ask their window for these
+        box.transient(self)
+        box.geometry(f"+{self.winfo_rootx() + 60}+{self.winfo_rooty() + 70}")
+
+        def save():
+            pr.PRONUNCIATIONS.write_text(words.get("1.0", "end-1c"), encoding="utf-8")
+            box.destroy()
+            self.set_voice(self.voice, self.speed)  # speaks the current paragraph again if it is playing
+
+        tk.Label(box, text="One word per line, first as written, then as spoken. Example\nLorry = Lori", justify="left",
+                 background=c["bar"], foreground=c["text"], font=(FONT, 13)).pack(anchor="w")
+        words = tk.Text(box, width=48, height=14, font=(FONT, 13), background=c["side"], foreground=c["text"],
+                        insertbackground=c["text"])
+        words.pack(pady=10)
+        if pr.PRONUNCIATIONS.exists():
+            words.insert("1.0", pr.PRONUNCIATIONS.read_text(encoding="utf-8"))
+        words.focus()
+        save_button = RoundButton(box, "Save", save, accent=True)
+        save_button.pack(anchor="e")
+        save_button.draw()
 
     def load(self, source):
         if not source:

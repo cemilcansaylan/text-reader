@@ -42,6 +42,10 @@ python paper_reader.py book.epub -o book.mp3
 python paper_reader.py note.md --dry        # only print the cleaned text
 ```
 
+## Change how a word is spoken
+
+In the window, open the menu with the three dots and choose **Pronunciation**. Write one word per line, for example `Lorry = Lori`. The words are kept in `.paper_reader_words.txt` in your home folder. The terminal and the Obsidian plugin use them too.
+
 ## Build an app that needs no Python
 
 **Mac.** This makes `PaperReader.app` in this folder. Move it to Applications.

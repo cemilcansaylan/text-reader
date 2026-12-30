@@ -13,6 +13,7 @@ SUPERTONIC = MODELS.parent / "supertonic"  # Turkish voices that sound more natu
 SUPERTONIC_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/"
                   "sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2")
 SUPERTONIC_VOICES = [f"tr_{kind}_{n}" for kind in ("female", "male") for n in range(1, 6)]  # in the order of its voice file
+PRONUNCIATIONS = Path.home() / ".paper_reader_words.txt"  # one "written = spoken" per line, shared by app, terminal and plugin
 DOCLING_OK = MODELS.parent / ".docling_ok"  # written after docling's models are cached
 DOCLING = MODELS.parent / "docling"  # filled by download_models.py, packed into the app
 
@@ -543,8 +544,19 @@ def say_supertonic(text, voice, speed, steps=10):
         yield with_word_times(resample_poly(audio, 80, 147), phrase, pause / speed)  # from 44100 to 24000 samples a second
 
 
+def with_pronunciations(text):
+    if not PRONUNCIATIONS.exists():
+        return text
+    for line in PRONUNCIATIONS.read_text(encoding="utf-8").splitlines():
+        written, _, spoken = (part.strip() for part in line.partition("="))
+        if written and spoken:
+            text = re.sub(rf"(?<!\w){re.escape(written)}(?!\w)", lambda _: spoken, text)
+    return text
+
+
 def say_parts(text, voice, speed=1.0):
     """Yield (audio, [(word, start_seconds), ...]) part by part, so playing can start before a long paragraph is finished."""
+    text = with_pronunciations(text)
     if voice.startswith("tr_"):
         yield from (say_supertonic if voice in SUPERTONIC_VOICES else say_piper)(text, voice, speed)
         return
@@ -571,6 +583,8 @@ def word_times(page_words, spoken, duration):
     if not known:  # no timestamps: spread by word length
         n = np.cumsum([0] + [len(w) + 1 for w in page_words])
         return list(duration * n[:-1] / n[-1])
+    if times[0] is None:  # the first word is spoken differently than written
+        known, times[0] = [0] + known, spoken[0][1]
     xs = np.interp(range(len(times)), known, [times[k] for k in known], right=np.inf)  # unmatched: between neighbours
     return list(np.maximum.accumulate(xs))
 
