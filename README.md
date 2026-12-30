@@ -36,7 +36,8 @@ python paper_reader_gui.py samples/sample_paper.pdf
 In the terminal, without a window
 
 ```bash
-python paper_reader.py paper.pdf -o paper.mp3
+python paper_reader.py paper.pdf                # read aloud
+python paper_reader.py paper.pdf -o paper.mp3   # save an MP3, do not play
 python paper_reader.py book.epub -o book.mp3
 python paper_reader.py note.md --dry        # only print the cleaned text
 ```

@@ -57,6 +57,11 @@ SUBS = [
     (r"[^\S\n]+", " "), (r" ([,.;:)])", r"\1"),
 ]
 
+SENTENCE_PAUSE, CLAUSE_PAUSE, COMMA_PAUSE = 0.6, 0.4, 0.3  # seconds in Turkish speech, see doi.org/10.3389/fpsyg.2022.778018
+SENTENCE_END = re.compile(r"""\n+|(?:(?<=[.!?…])|(?<=[.!?…]["”’»)]))  # also after a closing quote
+    (?<!\b\w\.)(?<!\b(?:Mr|Dr|St|Hz|No|Av)\.)(?<!\bMrs\.)(?<!\bProf\.)  # "Mr. Lorry" goes on
+    \s+(?![a-zçğıöşü])""", re.X)
+
 
 def is_turkish(text):
     """More than one letter in a hundred is a letter that English does not have."""
@@ -425,23 +430,66 @@ def get_piper(voice):
     return _turkish[voice]
 
 
-def with_word_times(audio, text):
+def number_as_words(number, kind="cardinal"):
+    from num2words import num2words
+    words = num2words(number, lang="tr", to=kind)  # written together, but the voices say single words more clearly
+    words = re.sub(r"(?<=\w)(milyar|milyon|bin|yüz)", r" \1", words)
+    return re.sub(r"(milyar|milyon|bin|yüz|on|yirmi|otuz|kırk|elli|altmış|yetmiş|seksen|doksan)(?=\w)(?![ıiuü]?nc[ıiuü])", r"\1 ", words)
+
+
+def numbers_as_words(text):
+    """The Turkish voices often say digits and Roman numbers wrongly."""
+    text = re.sub(r"(?<=\d)\.(?=\d{3}\b)", "", text)  # 12.500
+    text = re.sub(r"% ?(?=\d)", "yüzde ", text)
+    text = re.sub(r"\b([IVX]+)\. (?=\w)|^([IVX]+) (?=[A-ZÇĞİÖŞÜ])",
+                  lambda match: number_as_words(roman_number(match[1] or match[2]), "ordinal") + " ", text, flags=re.M)
+    text = re.sub(r"\b(\d\d?)\. (?=[A-ZÇĞİÖŞÜ])", lambda match: number_as_words(int(match[1]), "ordinal") + " ", text)
+    return re.sub(r"\d+", lambda match: number_as_words(int(match[0])), text)
+
+
+def roman_number(letters):
+    values = [{"I": 1, "V": 5, "X": 10}[letter] for letter in letters]
+    return sum(-value if value < following else value for value, following in zip(values, values[1:] + [0]))
+
+
+def turkish_phrases(text):
+    """[(phrase, pause after it in seconds), ...]. The Turkish voices hardly pause by themselves, so each phrase is spoken alone."""
+    text = numbers_as_words(text)
+    text = re.sub(r"(?<=\w)(?: *[–—] *| - )(?=\w)|(?<=\w) *[–—] +(?=[\"“(])", ", ", text)  # a dash between two parts of a sentence
+    text = re.sub("[–—]", "", text)
+    phrases = []
+    for sentence in SENTENCE_END.split(text):
+        for part in re.split(r"(?<=[;:])\s+", sentence):
+            for piece in re.split(r"(?<=,)\s+", part):
+                previous, pause = phrases[-1] if phrases else ("", 0)
+                too_short = min(len(previous), len(piece)) < 15 or len(previous) + len(piece) < 60
+                if pause == COMMA_PAUSE and too_short:  # a pause at every comma of a list sounds broken
+                    phrases.pop()
+                    piece = f"{previous} {piece}"
+                phrases.append((piece, COMMA_PAUSE))
+            phrases[-1] = phrases[-1][0], CLAUSE_PAUSE
+        phrases[-1] = phrases[-1][0], SENTENCE_PAUSE
+    return [(phrase, pause) for phrase, pause in phrases if re.search(r"\w", phrase)]
+
+
+def with_word_times(audio, text, pause):
     """The Turkish models give no word times, so they are spread by word length."""
+    loud = np.flatnonzero(np.abs(audio) > 0.03 * np.abs(audio).max())
+    audio = audio[max(loud[0] - SR // 50, 0):loud[-1] + SR // 20]  # the model's own silence differs every time
     words = text.split()
     starts = np.cumsum([0] + [len(word) + 1 for word in words]) / (len(text) + 1) * len(audio) / SR
-    audio = (0.7 * audio / max(np.abs(audio).max(), 0.01)).astype(np.float32)  # about as loud as Kokoro
-    return np.concatenate([audio, np.zeros(SR // 5, np.float32)]), list(zip(words, starts.tolist()))
+    loudness = min(0.11 / np.sqrt((audio ** 2).mean()), 0.95 / np.abs(audio).max())  # every phrase about as loud as Kokoro
+    audio = (loudness * audio).astype(np.float32)
+    return np.concatenate([audio, np.zeros(int(pause * SR), np.float32)]), list(zip(words, starts.tolist()))
 
 
 def say_piper(text, voice, speed):
-    """Same output as say_parts, one sentence at a time."""
+    """Same output as say_parts, one phrase at a time."""
     from scipy.signal import resample_poly
     model, settings, phonemes = get_piper(voice)
     ids, scales = settings["phoneme_id_map"], settings["inference"]
-    for sentence in re.split(r"(?<=[.!?…])\s+|\n+", text):
-        if not re.search(r"\w", sentence):
-            continue
-        sounds = unicodedata.normalize("NFD", phonemes.phonemize([sentence], strip=True)[0])
+    for phrase, pause in turkish_phrases(text):
+        sounds = unicodedata.normalize("NFD", phonemes.phonemize([phrase], strip=True)[0])
         numbers = ids["^"] + ids["_"]  # start mark, and an empty sound after every sound
         for sound in sounds:
             if sound in ids:
@@ -451,7 +499,7 @@ def say_piper(text, voice, speed):
             "input": numbers, "input_lengths": np.array([numbers.shape[1]], dtype=np.int64),
             "scales": np.array([scales["noise_scale"], scales["length_scale"] / speed, scales["noise_w"]], dtype=np.float32),
         })[0].squeeze()
-        yield with_word_times(resample_poly(audio, 160, 147), sentence)  # from 22050 to 24000 samples a second
+        yield with_word_times(resample_poly(audio, 160, 147), phrase, pause / speed)  # from 22050 to 24000 samples a second
 
 
 def get_supertonic():
@@ -466,31 +514,14 @@ def get_supertonic():
     return _turkish["supertonic"]
 
 
-def short_texts(text, longest=200):
-    """Whole sentences together up to the given length. Only longer sentences are cut, at a comma."""
-    pieces = []
-    for sentence in re.split(r"(?<=[.!?…])\s+|\n+", text):
-        pieces += re.split(r"(?<=[,;:])\s+", sentence) if len(sentence) > longest + 100 else [sentence]
-    current = ""
-    for piece in pieces:
-        if current and len(current) + len(piece) > longest:
-            yield current
-            current = ""
-        current = f"{current} {piece}".strip()
-    if current:
-        yield current
-
-
 def say_supertonic(text, voice, speed, steps=10):
-    """Same output as say_parts, a few sentences at a time. More steps sound better and take longer."""
+    """Same output as say_parts, one phrase at a time. More steps sound better and take longer."""
     from scipy.signal import resample_poly
     models, letters, sound_styles, length_styles = get_supertonic()
     n = SUPERTONIC_VOICES.index(voice)
     sound_style, length_style = sound_styles[n:n + 1], length_styles[n:n + 1]
-    for short_text in short_texts(text):
-        if not re.search(r"\w", short_text):
-            continue
-        spoken = re.sub("[–—‑]", "-", short_text)
+    for phrase, pause in turkish_phrases(text):
+        spoken = re.sub("[–—‑]", "-", phrase)
         spoken = re.sub("[“”«»]", '"', re.sub("[‘’`´]", "'", re.sub(r"[_|/#\[\]<>]", " ", spoken)))
         spoken = unicodedata.normalize("NFKD", " ".join(spoken.split()))
         if spoken[-1] not in ".!?;:,'\")…":
@@ -509,7 +540,7 @@ def say_supertonic(text, voice, speed, steps=10):
                 "latent_mask": np.ones((1, 1, frames), dtype=np.float32),
                 "current_step": np.array([step], dtype=np.float32), "total_step": np.array([steps], dtype=np.float32)})[0]
         audio = models["vocoder"].run(None, {"latent": sound})[0].squeeze()[:int(seconds * 44100)]
-        yield with_word_times(resample_poly(audio, 80, 147), short_text)  # from 44100 to 24000 samples a second
+        yield with_word_times(resample_poly(audio, 80, 147), phrase, pause / speed)  # from 44100 to 24000 samples a second
 
 
 def say_parts(text, voice, speed=1.0):
@@ -553,9 +584,9 @@ def warm_up(voice):
         list(say_parts("Ready.", voice))
 
 
-def speak(text, out, voice, speed):
+def speak(text, voice, speed):
     warm_up(voice)
-    q, chunks = queue.Queue(), []
+    q = queue.Queue()
 
     def play():
         with sd.OutputStream(samplerate=SR, channels=1, dtype="float32") as s:
@@ -566,7 +597,6 @@ def speak(text, out, voice, speed):
     t.start()
     try:
         for a, _ in say_parts(text, voice, speed):
-            chunks.append(a)
             q.put(a)
     except KeyboardInterrupt:
         with q.mutex:
@@ -574,9 +604,20 @@ def speak(text, out, voice, speed):
     finally:
         q.put(None)
         t.join()
-        if chunks:
-            sf.write(out, np.concatenate(chunks), SR, format="MP3")
-            print(f"saved {out}")
+
+
+def save_mp3(text, out, voice, speed):
+    warm_up(voice)
+    paragraphs = text.splitlines()
+    unfinished = Path(out).with_suffix(".part")  # so a stopped file is not taken for a finished one
+    with sf.SoundFile(unfinished, "w", SR, 1, format="MP3") as mp3:
+        for number, paragraph in enumerate(paragraphs, 1):
+            print(f"\rSaving {number} of {len(paragraphs)}", end="", flush=True)
+            for audio, _ in say_parts(paragraph, voice, speed):
+                mp3.write(audio)
+            mp3.write(np.zeros(int(0.4 * SR), np.float32))  # a longer pause after a paragraph
+    unfinished.replace(out)
+    print(f"\nSaved {out}")
 
 
 def serve():
@@ -621,7 +662,7 @@ def serve():
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("src", nargs="?", help="PDF, Markdown, EPUB or saved .html path, or article URL")
-    ap.add_argument("-o", "--out", default="paper.mp3")
+    ap.add_argument("-o", "--out", help="save an MP3 file and do not play")
     ap.add_argument("--voice", help="default: af_heart, or tr_female_5 for Turkish text")
     ap.add_argument("--speed", type=float, default=1.0)
     ap.add_argument("--vision", action="store_true", help="PDF layout by vision model (docling)")
@@ -633,4 +674,10 @@ if __name__ == "__main__":
     if not a.src:
         ap.error("give a PDF, a Markdown file, an EPUB book, an .html file or a URL")
     text = read_text(a.src, a.vision)
-    print(text) if a.dry else speak(text, a.out, a.voice or matching_voice("af_heart", text), a.speed)
+    voice = a.voice or matching_voice("af_heart", text)
+    if a.dry:
+        print(text)
+    elif a.out:
+        save_mp3(text, a.out, voice, a.speed)
+    else:
+        speak(text, voice, a.speed)
